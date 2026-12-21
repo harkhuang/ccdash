@@ -1,0 +1,423 @@
+"""SQLite 本地持久化存储（WAL 模式、事务安全、单调已读水位、增量索引状态）。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from .models import ReadState, TokenEvent
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS read_states (
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    read_message_id TEXT,
+    read_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+    read_ordinal INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (provider, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS file_index_state (
+    source_path TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    inode INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    line_count INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS token_events (
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER,
+    context_window INTEGER,
+    project_key TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (provider, session_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_events_ts ON token_events(timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_token_events_project ON token_events(project_key, timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS session_cache (
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    source_path TEXT,
+    git_branch TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    latest_summary TEXT NOT NULL DEFAULT '',
+    model TEXT,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    last_activity_ms INTEGER NOT NULL DEFAULT 0,
+    latest_completed_msg_id TEXT,
+    latest_completed_msg_ts_ms INTEGER NOT NULL DEFAULT 0,
+    latest_completed_msg_ordinal INTEGER NOT NULL DEFAULT 0,
+    latest_real_user_ts_ms INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (provider, session_id)
+);
+"""
+
+
+class CCDashDB:
+    """线程安全、多进程并发安全的 SQLite 存储层。"""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._init_schema()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=5.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            self._local.conn = conn
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._get_conn()
+        conn.executescript(SCHEMA_SQL)
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self._get_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    # ── ReadState (单调递增，防止并发/旧写入覆盖新位置) ──────────────────────
+
+    def get_read_state(self, provider: str, session_id: str) -> Optional[ReadState]:
+        row = self._get_conn().execute(
+            "SELECT * FROM read_states WHERE provider=? AND session_id=?",
+            (provider, session_id),
+        ).fetchone()
+        if not row:
+            return None
+        return ReadState(
+            provider=row["provider"],
+            session_id=row["session_id"],
+            read_message_id=row["read_message_id"],
+            read_timestamp_ms=row["read_timestamp_ms"],
+            read_ordinal=row["read_ordinal"],
+            updated_at_ms=row["updated_at_ms"],
+            updated_by=row["updated_by"],
+        )
+
+    def get_all_read_states(self) -> dict[tuple[str, str], ReadState]:
+        rows = self._get_conn().execute("SELECT * FROM read_states").fetchall()
+        out: dict[tuple[str, str], ReadState] = {}
+        for row in rows:
+            out[(row["provider"], row["session_id"])] = ReadState(
+                provider=row["provider"],
+                session_id=row["session_id"],
+                read_message_id=row["read_message_id"],
+                read_timestamp_ms=row["read_timestamp_ms"],
+                read_ordinal=row["read_ordinal"],
+                updated_at_ms=row["updated_at_ms"],
+                updated_by=row["updated_by"],
+            )
+        return out
+
+    def advance_read_state(
+        self,
+        provider: str,
+        session_id: str,
+        *,
+        message_id: Optional[str],
+        timestamp_ms: int,
+        ordinal: int,
+        updated_by: str,
+    ) -> ReadState:
+        """原子、单调推进已读水位；若新位置不高于已存位置则保持不变。"""
+        now_ms = int(time.time() * 1000)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM read_states WHERE provider=? AND session_id=?",
+                (provider, session_id),
+            ).fetchone()
+            if row is not None:
+                cur_ts = int(row["read_timestamp_ms"])
+                cur_ord = int(row["read_ordinal"])
+                # 严格单调比较：(timestamp_ms, ordinal) 仅前进不回退
+                if (timestamp_ms, ordinal) <= (cur_ts, cur_ord):
+                    return ReadState(
+                        provider=row["provider"],
+                        session_id=row["session_id"],
+                        read_message_id=row["read_message_id"],
+                        read_timestamp_ms=cur_ts,
+                        read_ordinal=cur_ord,
+                        updated_at_ms=int(row["updated_at_ms"]),
+                        updated_by=row["updated_by"],
+                    )
+            conn.execute(
+                """
+                INSERT INTO read_states (
+                    provider, session_id, read_message_id,
+                    read_timestamp_ms, read_ordinal, updated_at_ms, updated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, session_id) DO UPDATE SET
+                    read_message_id=excluded.read_message_id,
+                    read_timestamp_ms=excluded.read_timestamp_ms,
+                    read_ordinal=excluded.read_ordinal,
+                    updated_at_ms=excluded.updated_at_ms,
+                    updated_by=excluded.updated_by
+                """,
+                (provider, session_id, message_id, timestamp_ms, ordinal, now_ms, updated_by),
+            )
+        return ReadState(
+            provider=provider,
+            session_id=session_id,
+            read_message_id=message_id,
+            read_timestamp_ms=timestamp_ms,
+            read_ordinal=ordinal,
+            updated_at_ms=now_ms,
+            updated_by=updated_by,
+        )
+
+    # ── File index state (增量偏移) ──────────────────────────────────────────
+
+    def get_file_state(self, source_path: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM file_index_state WHERE source_path=?",
+            (source_path,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        except Exception:
+            d["meta"] = {}
+        return d
+
+    def upsert_file_state(
+        self,
+        *,
+        source_path: str,
+        provider: str,
+        session_id: str,
+        inode: int,
+        file_size: int,
+        byte_offset: int,
+        mtime_ns: int,
+        line_count: int,
+        meta: dict[str, Any],
+    ) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO file_index_state (
+                    source_path, provider, session_id, inode, file_size,
+                    byte_offset, mtime_ns, line_count, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_path) DO UPDATE SET
+                    provider=excluded.provider,
+                    session_id=excluded.session_id,
+                    inode=excluded.inode,
+                    file_size=excluded.file_size,
+                    byte_offset=excluded.byte_offset,
+                    mtime_ns=excluded.mtime_ns,
+                    line_count=excluded.line_count,
+                    meta_json=excluded.meta_json
+                """,
+                (
+                    source_path,
+                    provider,
+                    session_id,
+                    inode,
+                    file_size,
+                    byte_offset,
+                    mtime_ns,
+                    line_count,
+                    json.dumps(meta, ensure_ascii=False),
+                ),
+            )
+
+    # ── Token events (幂等去重写入) ──────────────────────────────────────────
+
+    def upsert_token_events(self, events: list[TokenEvent]) -> None:
+        if not events:
+            return
+        with self.transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO token_events (
+                    provider, session_id, event_id, timestamp_ms, model,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                    reasoning_tokens, total_tokens, context_tokens, context_window, project_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, session_id, event_id) DO UPDATE SET
+                    timestamp_ms=excluded.timestamp_ms,
+                    model=COALESCE(excluded.model, token_events.model),
+                    input_tokens=MAX(token_events.input_tokens, excluded.input_tokens),
+                    output_tokens=MAX(token_events.output_tokens, excluded.output_tokens),
+                    cache_read_tokens=MAX(token_events.cache_read_tokens, excluded.cache_read_tokens),
+                    cache_write_tokens=MAX(token_events.cache_write_tokens, excluded.cache_write_tokens),
+                    reasoning_tokens=MAX(token_events.reasoning_tokens, excluded.reasoning_tokens),
+                    total_tokens=MAX(token_events.total_tokens, excluded.total_tokens),
+                    context_tokens=COALESCE(excluded.context_tokens, token_events.context_tokens),
+                    context_window=COALESCE(excluded.context_window, token_events.context_window),
+                    project_key=CASE WHEN excluded.project_key != '' THEN excluded.project_key ELSE token_events.project_key END
+                """,
+                [
+                    (
+                        e.provider,
+                        e.session_id,
+                        e.event_id,
+                        e.timestamp_ms,
+                        e.model,
+                        e.input_tokens,
+                        e.output_tokens,
+                        e.cache_read_tokens,
+                        e.cache_write_tokens,
+                        e.reasoning_tokens,
+                        e.total_tokens,
+                        e.context_tokens,
+                        e.context_window,
+                        e.project_key,
+                    )
+                    for e in events
+                ],
+            )
+
+    def delete_session_token_events(self, provider: str, session_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM token_events WHERE provider=? AND session_id=?",
+                (provider, session_id),
+            )
+
+    def query_token_events(
+        self,
+        *,
+        since_ms: Optional[int] = None,
+        provider: Optional[str] = None,
+        project_key: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM token_events WHERE 1=1"
+        params: list[Any] = []
+        if since_ms is not None:
+            sql += " AND timestamp_ms >= ?"
+            params.append(since_ms)
+        if provider:
+            sql += " AND provider = ?"
+            params.append(provider)
+        if project_key:
+            sql += " AND project_key = ?"
+            params.append(project_key)
+        if session_id:
+            sql += " AND session_id = ?"
+            params.append(session_id)
+        sql += " ORDER BY timestamp_ms ASC"
+        return [dict(r) for r in self._get_conn().execute(sql, params).fetchall()]
+
+    # ── Session cache ────────────────────────────────────────────────────────
+
+    def upsert_session_cache(self, row: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO session_cache (
+                    provider, session_id, project_key, cwd, source_path, git_branch,
+                    title, latest_summary, model, created_at_ms, last_activity_ms,
+                    latest_completed_msg_id, latest_completed_msg_ts_ms,
+                    latest_completed_msg_ordinal, latest_real_user_ts_ms,
+                    message_count, stats_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, session_id) DO UPDATE SET
+                    project_key=excluded.project_key,
+                    cwd=excluded.cwd,
+                    source_path=COALESCE(excluded.source_path, session_cache.source_path),
+                    git_branch=COALESCE(excluded.git_branch, session_cache.git_branch),
+                    title=CASE WHEN excluded.title != '' THEN excluded.title ELSE session_cache.title END,
+                    latest_summary=CASE WHEN excluded.latest_summary != '' THEN excluded.latest_summary ELSE session_cache.latest_summary END,
+                    model=COALESCE(excluded.model, session_cache.model),
+                    created_at_ms=CASE WHEN session_cache.created_at_ms > 0 AND excluded.created_at_ms > 0 THEN MIN(session_cache.created_at_ms, excluded.created_at_ms) ELSE MAX(session_cache.created_at_ms, excluded.created_at_ms) END,
+                    last_activity_ms=MAX(session_cache.last_activity_ms, excluded.last_activity_ms),
+                    latest_completed_msg_id=COALESCE(excluded.latest_completed_msg_id, session_cache.latest_completed_msg_id),
+                    latest_completed_msg_ts_ms=MAX(session_cache.latest_completed_msg_ts_ms, excluded.latest_completed_msg_ts_ms),
+                    latest_completed_msg_ordinal=MAX(session_cache.latest_completed_msg_ordinal, excluded.latest_completed_msg_ordinal),
+                    latest_real_user_ts_ms=MAX(session_cache.latest_real_user_ts_ms, excluded.latest_real_user_ts_ms),
+                    message_count=MAX(session_cache.message_count, excluded.message_count),
+                    stats_json=excluded.stats_json
+                """,
+                (
+                    row["provider"],
+                    row["session_id"],
+                    row["project_key"],
+                    row["cwd"],
+                    row.get("source_path"),
+                    row.get("git_branch"),
+                    row.get("title", ""),
+                    row.get("latest_summary", ""),
+                    row.get("model"),
+                    int(row.get("created_at_ms", 0)),
+                    int(row.get("last_activity_ms", 0)),
+                    row.get("latest_completed_msg_id"),
+                    int(row.get("latest_completed_msg_ts_ms", 0)),
+                    int(row.get("latest_completed_msg_ordinal", 0)),
+                    int(row.get("latest_real_user_ts_ms", 0)),
+                    int(row.get("message_count", 0)),
+                    json.dumps(row.get("stats", {}), ensure_ascii=False),
+                ),
+            )
+
+    def get_all_session_cache(self) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute("SELECT * FROM session_cache").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["stats"] = json.loads(d.pop("stats_json") or "{}")
+            except Exception:
+                d["stats"] = {}
+            out.append(d)
+        return out
