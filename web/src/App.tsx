@@ -2,9 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity,
   BarChart3,
-  ChevronDown,
   ListTree,
-  MessageSquareText,
   RefreshCw,
   Terminal,
 } from 'lucide-react'
@@ -21,7 +19,6 @@ export default function App() {
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
   const [sseDisconnectedOnce, setSseDisconnectedOnce] = useState(false)
-  const [mobileNavOpen, setMobileNavOpen] = useState(false)
 
   const messagesLeaveAckRef = useRef<(() => Promise<void>) | null>(null)
 
@@ -79,7 +76,6 @@ export default function App() {
 
   const navigateTo = useCallback(
     async (nextPage: NavPage) => {
-      setMobileNavOpen(false)
       if (page === 'messages' && nextPage !== 'messages' && messagesLeaveAckRef.current) {
         await messagesLeaveAckRef.current()
       }
@@ -88,7 +84,7 @@ export default function App() {
     [page]
   )
 
-  const openMessages = (s: Session) => {
+  const openSession = (s: Session) => {
     setSelectedSessionKey(s.stable_key)
     setPage('messages')
   }
@@ -96,253 +92,167 @@ export default function App() {
   const navItems: Array<{
     id: NavPage
     label: string
-    shortLabel: string
     icon: React.ComponentType<{ className?: string }>
     badge?: number
   }> = [
-    { id: 'sessions', label: 'Sessions 会话', shortLabel: '会话', icon: ListTree, badge: data?.overview.online_sessions },
+    {
+      id: 'sessions',
+      label: '会话总览',
+      icon: ListTree,
+      badge: data?.overview.online_sessions,
+    },
     {
       id: 'messages',
-      label: 'Messages 消息中心',
-      shortLabel: '消息中心',
-      icon: MessageSquareText,
+      label: '同步终端 / 对话',
+      icon: Terminal,
       badge: data?.overview.unread_count,
     },
-    { id: 'usage', label: 'Usage 用量分析', shortLabel: '用量', icon: BarChart3 },
+    {
+      id: 'usage',
+      label: 'Token 统计',
+      icon: BarChart3,
+    },
   ]
 
-  const isMessagesMode = page === 'messages'
+  const isWorkspacePage = page === 'messages'
 
   return (
-    <div
-      className={
-        isMessagesMode
-          ? 'ccr-shell flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0c1014] text-[#e1e8ed]'
-          : 'flex h-screen overflow-hidden bg-[#090d16] text-slate-200'
-      }
-    >
-      {/* 非 Messages 页面保留原有左侧固定导航栏 */}
-      {!isMessagesMode && (
-        <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b]">
-          <div className="flex items-center gap-2 border-b border-slate-800/80 px-4 py-3.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
-              CC
-            </div>
-            <div>
-              <div className="text-sm font-bold tracking-tight text-white">CCDash</div>
-              <div className="text-[10px] text-slate-500">Claude / Codex 会话共享</div>
-            </div>
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-[#090d16] text-slate-200">
+      {/* 全局最左侧固定导航栏：任何页面、任何点击下永久保持固定，绝不消失 */}
+      <aside
+        data-testid="global-left-nav"
+        className="flex w-48 shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b] lg:w-52"
+      >
+        <button
+          type="button"
+          onClick={() => navigateTo('sessions')}
+          className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5 text-left transition hover:bg-slate-800/30"
+        >
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
+            CC
           </div>
-
-          <nav className="flex-1 space-y-1 p-2.5 text-xs">
-            {navItems.map((item) => {
-              const Icon = item.icon
-              const active = page === item.id
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigateTo(item.id)}
-                  className={`flex w-full items-center justify-between rounded-md px-3 py-2 font-medium transition ${
-                    active
-                      ? 'bg-slate-800/90 text-white shadow-sm'
-                      : 'text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className={`h-4 w-4 ${active ? 'text-emerald-400' : 'text-slate-500'}`} />
-                    {item.label}
-                  </span>
-                  {item.badge !== undefined && item.badge > 0 && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                        item.id === 'messages'
-                          ? 'bg-orange-500/20 text-orange-300'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-          </nav>
-
-          <div className="border-t border-slate-800/80 px-4 py-3 text-[11px] text-slate-500">
-            <div className="flex items-center gap-1.5">
-              <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-              <span>{sseConnected ? 'SSE 实时同步已连接' : '重连中...'}</span>
-            </div>
-            <div className="mt-1 font-mono text-[10px]">{data?.host || 'remote'} · v{data?.version || '1.0.0'}</div>
+          <div className="min-w-0">
+            <div className="truncate text-sm font-bold tracking-tight text-white">CCDash</div>
+            <div className="truncate text-[10px] text-slate-400">Claude 原生多端同步</div>
           </div>
-        </aside>
-      )}
+        </button>
 
-      {/* Messages 专属顶栏（全局导航收为顶栏菜单，把全部视口留给两栏阅读工作台） */}
-      {isMessagesMode && (
-        <header className="relative flex h-[50px] shrink-0 items-center gap-3 border-b border-[#283139] bg-[#11161b] px-4">
-          <button
-            type="button"
-            onClick={() => navigateTo('sessions')}
-            className="ccr-mono inline-flex items-center gap-2 text-[17px] font-bold tracking-tight text-[#e1e8ed] hover:text-white"
-            title="返回会话列表"
-          >
-            <Terminal className="h-5 w-5 text-[#58e1c3]" />
-            <span>ccdash</span>
-          </button>
-
-          <span className="hidden h-4 w-px bg-[#34404b] md:inline-block" />
-
-          {/* 桌面宽屏横向导航菜单 */}
-          <nav className="hidden items-center gap-1 md:flex" aria-label="全局导航">
-            {navItems.map((item) => {
-              const active = page === item.id
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => navigateTo(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[13px] transition ${
-                    active
-                      ? 'bg-[#162d2e] font-semibold text-[#58e1c3]'
-                      : 'text-[#9baab7] hover:bg-[#202c34] hover:text-white'
-                  }`}
-                >
-                  <span>{item.shortLabel}</span>
-                  {item.badge !== undefined && item.badge > 0 && (item.id === 'messages') && (
-                    <span className="ccr-mono rounded bg-[#3a2b1a] px-1 text-[11px] text-[#ffba64]">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-          </nav>
-
-          {/* 窄屏下拉菜单 */}
-          <div className="relative md:hidden">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen((v) => !v)}
-              className="ccr-txtbtn"
-              aria-expanded={mobileNavOpen}
-            >
-              <span>消息中心</span>
-              <ChevronDown className="h-3.5 w-3.5" />
-            </button>
-            {mobileNavOpen && (
-              <div className="absolute left-0 top-full z-50 mt-1 w-44 rounded-md border border-[#34424d] bg-[#131b22] p-1 shadow-2xl">
-                {navItems.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => navigateTo(item.id)}
-                    className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-[13px] ${
-                      page === item.id
-                        ? 'bg-[#162d2e] font-semibold text-[#58e1c3]'
-                        : 'text-[#c4d2dd] hover:bg-[#202c34]'
+        <nav className="flex-1 space-y-1 p-2.5 text-xs" aria-label="主导航栏">
+          {navItems.map((item) => {
+            const Icon = item.icon
+            const active = page === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => navigateTo(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex w-full items-center justify-between rounded-md px-3 py-2.5 font-medium transition ${
+                  active
+                    ? 'bg-emerald-500/15 text-white ring-1 ring-emerald-500/30'
+                    : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 truncate">
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-emerald-400' : 'text-slate-500'}`} />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span
+                    className={`ml-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                      item.id === 'messages'
+                        ? 'bg-orange-500/20 text-orange-300'
+                        : 'bg-slate-800 text-slate-300'
                     }`}
                   >
-                    <span>{item.shortLabel}</span>
-                    {item.badge !== undefined && item.badge > 0 && (
-                      <span className="ccr-mono text-[11px] text-[#ffba64]">{item.badge}</span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </nav>
 
-          <div className="ml-auto flex items-center gap-2.5">
-            <span
-              className="hidden items-center gap-1.5 text-[12px] text-[#8495a5] lg:inline-flex"
-              title={sseConnected ? 'SSE 实时同步已连接' : 'SSE 连接断开，正在重连'}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-[#83dc94]' : 'bg-[#ffba64]'}`}
-              />
-              <span>{sseConnected ? '实时同步' : '重连中'}</span>
+        <div className="space-y-2 border-t border-slate-800/80 px-3.5 py-3 text-[11px] text-slate-500">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+              <span>{sseConnected ? '实时同步在线' : '重连中...'}</span>
             </span>
             <button
               type="button"
               onClick={loadBootstrap}
-              className="ccr-txtbtn"
-              title="立即同步全部会话"
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              title="立即刷新会话与统计"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">同步</span>
             </button>
           </div>
-        </header>
-      )}
+          {data && (
+            <div className="font-mono text-[10px] text-slate-400">
+              今日 {fmtTokens(data.overview.today_tokens)} · 在线 {data.overview.online_sessions}
+            </div>
+          )}
+          <div className="truncate font-mono text-[10px] text-slate-600">
+            {data?.host || 'local'} · v{data?.version || '2.0.0'}
+          </div>
+        </div>
+      </aside>
 
       {/* 右侧主内容区 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {!isMessagesMode && (
-          <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800/90 bg-[#0d1320] px-5">
+        {!isWorkspacePage && (
+          <header className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/90 bg-[#0d1320] px-5">
             <div className="flex items-center gap-3 text-xs">
               <Activity className="h-4 w-4 text-emerald-400" />
               <span className="font-semibold text-slate-100">
                 {navItems.find((n) => n.id === page)?.label}
               </span>
               {data && (
-                <span className="hidden font-mono text-[11px] text-slate-500 md:inline">
-                  今日 {fmtTokens(data.overview.today_tokens)} · 未读 {data.overview.unread_count}
+                <span className="hidden font-mono text-[11px] text-slate-400 md:inline">
+                  Claude 在线 {data.overview.online_sessions} · 今日 {fmtTokens(data.overview.today_tokens)} tokens
                 </span>
               )}
             </div>
             <button
               type="button"
               onClick={loadBootstrap}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-cyan-500/50 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-emerald-500/50 hover:text-white"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> 立即同步
+              <RefreshCw className="h-3.5 w-3.5" /> 刷新
             </button>
           </header>
         )}
 
         <main
           className={
-            isMessagesMode
-              ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden'
+            isWorkspacePage
+              ? 'ccr-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0c1014] text-[#e1e8ed]'
               : 'flex-1 overflow-y-auto p-4'
           }
         >
           {sseDisconnectedOnce && !sseConnected && (
-            <div
-              className={
-                isMessagesMode
-                  ? 'flex shrink-0 items-center justify-between border-b border-[#57442b] bg-[#292117] px-4 py-1.5 text-[12.5px] text-[#ffba64]'
-                  : 'mb-3 flex items-center justify-between rounded border border-amber-500/40 bg-amber-950/30 px-4 py-2 text-xs text-amber-200'
-              }
-            >
-              <span>实时流连接已断开，正在自动重连远端后端（当前展示为断线前缓存数据）...</span>
+            <div className="flex shrink-0 items-center justify-between border-b border-amber-500/40 bg-amber-950/40 px-4 py-1.5 text-xs text-amber-200">
+              <span>实时流连接已断开，正在自动重连后端...</span>
               <button
                 type="button"
                 onClick={loadBootstrap}
                 className="rounded border border-amber-400/50 px-2 py-0.5 text-[11px] hover:bg-amber-500/20"
               >
-                手动重试
+                重试
               </button>
             </div>
           )}
           {error && (
-            <div
-              className={
-                isMessagesMode
-                  ? 'shrink-0 border-b border-red-500/40 bg-red-950/30 px-4 py-1.5 text-xs text-red-300'
-                  : 'mb-3 rounded border border-red-500/40 bg-red-950/30 px-4 py-2 text-xs text-red-300'
-              }
-            >
+            <div className="shrink-0 border-b border-red-500/40 bg-red-950/30 px-4 py-1.5 text-xs text-red-300">
               {error}
             </div>
           )}
           {!data ? (
-            <div className="py-20 text-center text-xs text-slate-500">正在同步远端 Claude / Codex / Agy 会话数据...</div>
+            <div className="py-20 text-center text-xs text-slate-500">正在同步 Claude Code 会话数据...</div>
           ) : (
             <>
-              {page === 'sessions' && <SessionsPage sessions={data.sessions} onOpenMessages={openMessages} />}
+              {page === 'sessions' && <SessionsPage sessions={data.sessions} onOpenMessages={openSession} />}
               {page === 'messages' && (
                 <MessagesPage
                   projects={data.projects}
@@ -360,7 +270,6 @@ export default function App() {
           )}
         </main>
       </div>
-
     </div>
   )
 }

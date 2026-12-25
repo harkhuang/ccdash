@@ -152,19 +152,7 @@
   background: #1d1614;
 }
 
-.ccr-provider-codex {
-  color: #79d2bf;
-  border-color: #24453f;
-  background: #11211f;
-}
-
-.ccr-provider-agy {
-  color: #c4b5fd;
-  border-color: #3f3160;
-  background: #1b1629;
-}
-
-/* 右栏头部（严格两行） */
+/* 右栏头部 */
 .ccr-topic {
   padding: 12px 24px 11px;
   background: #0f1419;
@@ -344,14 +332,6 @@
 
 .ccr-msg.assistant .ccr-author {
   color: #f0a183;
-}
-
-.ccr-msg.assistant.is-codex .ccr-author {
-  color: var(--ccr-mint);
-}
-
-.ccr-msg.assistant.is-agy .ccr-author {
-  color: #c4b5fd;
 }
 
 .ccr-bubble {

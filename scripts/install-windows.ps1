@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-安装 Windows PowerShell `dash` 快捷函数（`dash` 加入远端共享的 claude/codex 会话，`dash -Web` 打开 Web）。
+安装 Windows PowerShell `dash` 快捷函数（`dash` 加入远端共享的 Claude 会话，`dash -Web` 打开 Web 同步终端）。
 
 .DESCRIPTION
 - 自动备份已有 PowerShell Profile（如存在）

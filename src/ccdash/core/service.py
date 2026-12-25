@@ -19,10 +19,8 @@ from ..models import (
     TerminalBinding,
     TokenUsage,
 )
-from ..providers.agy import AgyProvider
 from ..providers.base import ParsedSessionData, normalize_project_key
 from ..providers.claude import ClaudeProvider
-from ..providers.codex import CodexProvider
 from ..tmux_ctrl.server import TmuxController, TmuxPaneInfo
 from .analytics import aggregate_projects, build_overview_and_trends, local_day_start_ms
 from .proc_scan import ProcInfo, scan_user_processes, verify_process_identity
@@ -46,8 +44,6 @@ class CCDashService:
         self.db = CCDashDB(self.config.db_path)
         self.read_state_mgr = ReadStateManager(self.db)
         self.claude = ClaudeProvider(self.config.claude_dir)
-        self.codex = CodexProvider(self.config.codex_dir)
-        self.agy = AgyProvider(self.config.agy_dir)
         self.tmux = tmux_controller or TmuxController(self.config)
         self._proc_scanner = proc_scanner or scan_user_processes
         self._proc_verifier = proc_verifier or (lambda pid, ps: verify_process_identity(pid, ps))
@@ -123,11 +119,8 @@ class CCDashService:
         panes = self.tmux.list_panes()
         panes_by_tty = {p.pane_tty: p for p in panes if p.pane_tty}
 
-        # 2. 发现多 Provider 运行实例
-        runtime_instances: list[RuntimeInstance] = []
-        runtime_instances.extend(self.claude.discover_runtime_instances(procs))
-        runtime_instances.extend(self.codex.discover_runtime_instances(procs))
-        runtime_instances.extend(self.agy.discover_runtime_instances(procs))
+        # 2. 发现 Claude Code 运行实例
+        runtime_instances: list[RuntimeInstance] = self.claude.discover_runtime_instances(procs)
 
         runtime_by_key: dict[tuple[str, str], RuntimeInstance] = {}
         unlinked_instances: list[RuntimeInstance] = []
@@ -146,17 +139,11 @@ class CCDashService:
             else:
                 unlinked_instances.append(inst)
 
-        # 3. 增量同步各 Provider 磁盘日志与历史索引
+        # 3. 增量同步 Claude Code 磁盘日志与历史索引
         parsed_claude = self.claude.sync_sessions(self.db, full_history=full_history)
-        parsed_codex = self.codex.sync_sessions(self.db, full_history=full_history)
-        parsed_agy = self.agy.sync_sessions(self.db, full_history=full_history)
-        parsed_all: dict[tuple[str, str], ParsedSessionData] = {}
-        for sid, p in parsed_claude.items():
-            parsed_all[(Provider.CLAUDE.value, sid)] = p
-        for sid, p in parsed_codex.items():
-            parsed_all[(Provider.CODEX.value, sid)] = p
-        for sid, p in parsed_agy.items():
-            parsed_all[(Provider.AGY.value, sid)] = p
+        parsed_all: dict[tuple[str, str], ParsedSessionData] = {
+            (Provider.CLAUDE.value, sid): p for sid, p in parsed_claude.items()
+        }
 
         # 4. 加载全部持久化已读水位
         read_states = self.read_state_mgr.get_all()
@@ -179,15 +166,6 @@ class CCDashService:
                 is_online = True
                 status = rt.status
                 status_reason = rt.status_reason
-                # Codex / Agy 运行状态结合最新生命周期事件 / summaries 状态细分
-                if prov in (Provider.CODEX.value, Provider.AGY.value) and parsed and parsed.inferred_live_status:
-                    st_map = {
-                        "working": RuntimeStatus.WORKING,
-                        "waiting": RuntimeStatus.WAITING,
-                        "idle": RuntimeStatus.IDLE,
-                    }
-                    status = st_map.get(parsed.inferred_live_status, status)
-                    status_reason = parsed.inferred_live_reason or status_reason
                 terminal = rt.terminal
                 can_jump = terminal.can_jump
                 jump_reason = terminal.reason
@@ -446,35 +424,22 @@ class CCDashService:
     ) -> tuple[list[Message], dict[str, Any]]:
         sess = self.get_session(provider, session_id)
         source_path = sess.source_path if sess else None
-        if provider == Provider.CLAUDE.value:
-            msgs, meta = self.claude.load_messages(
-                session_id, source_path, limit=limit, before_ordinal=before_ordinal
-            )
-        elif provider == Provider.CODEX.value:
-            msgs, meta = self.codex.load_messages(
-                session_id, source_path, limit=limit, before_ordinal=before_ordinal
-            )
-        elif provider == Provider.AGY.value:
-            msgs, meta = self.agy.load_messages(
-                session_id, source_path, limit=limit, before_ordinal=before_ordinal
-            )
-        else:
+        if provider != Provider.CLAUDE.value:
             return [], {"has_more": False}
+        msgs, meta = self.claude.load_messages(
+            session_id, source_path, limit=limit, before_ordinal=before_ordinal
+        )
 
         # 实时刷新状态信息（独立于首页慢刷新）
         live_status = sess.status.value if sess else RuntimeStatus.CLOSED.value
         live_reason = sess.status_reason if sess else ""
-        if provider == Provider.CLAUDE.value and sess and sess.runtime:
+        if sess and sess.runtime:
             regs = self.claude._load_session_registrations()
             reg = regs.get(sess.runtime.pid)
             if reg:
                 from ..providers.claude import _map_claude_status
                 st, rs = _map_claude_status(reg.get("status"))
                 live_status, live_reason = st.value, rs
-        elif provider == Provider.AGY.value and sess and sess.is_online:
-            st_s, rs_s = self.agy.get_live_status(session_id)
-            if st_s:
-                live_status, live_reason = st_s, rs_s
 
         rs_obj = self.read_state_mgr.get(provider, session_id)
         meta["status"] = live_status

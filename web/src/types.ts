@@ -1,4 +1,4 @@
-export type Provider = 'claude' | 'codex' | 'agy'
+export type Provider = 'claude'
 export type RuntimeStatus = 'working' | 'waiting' | 'idle' | 'closed' | 'unknown'
 export type NavPage = 'sessions' | 'messages' | 'usage'
 
@@ -165,8 +165,6 @@ export interface Project {
   total_sessions: number
   online_sessions: number
   claude_sessions: number
-  codex_sessions: number
-  agy_sessions: number
   working_count: number
   waiting_count: number
   unread_count: number
@@ -188,8 +186,6 @@ export interface OverviewStats {
   today_billed_sessions: number
   recent_5m_tokens: number
   claude_sessions: number
-  codex_sessions: number
-  agy_sessions: number
   online_sessions: number
   working_count: number
   waiting_count: number
@@ -205,8 +201,6 @@ export interface TrendBucket {
   date?: string
   label?: string
   claude_tokens: number
-  codex_tokens: number
-  agy_tokens: number
   total_tokens: number
   requests: number
 }
@@ -252,7 +246,7 @@ export interface BootstrapPayload {
   hourly: TrendBucket[]
   daily_7d: TrendBucket[]
   by_model: ModelUsageRow[]
-  accounting_notes: { claude: string; codex: string; agy?: string }
+  accounting_notes: { claude: string }
   projects: Project[]
   sessions: Session[]
   home_session_keys: string[]

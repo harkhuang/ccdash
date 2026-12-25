@@ -1,11 +1,10 @@
-"""CCDash 全局路径与运行时配置。"""
+"""CCDash 全局路径与运行时配置（仅 Claude Code）。"""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -16,15 +15,9 @@ class CCDashConfig:
     data_dir: Path
     db_path: Path
     claude_dir: Path
-    codex_dir: Path
     tmux_socket: str
     web_host: str
     web_port: int
-    agy_dir: Optional[Path] = None
-
-    def __post_init__(self) -> None:
-        if self.agy_dir is None:
-            object.__setattr__(self, "agy_dir", (self.home_dir / ".gemini" / "antigravity-cli").resolve())
 
     @classmethod
     def from_env(cls) -> "CCDashConfig":
@@ -35,12 +28,6 @@ class CCDashConfig:
         claude_dir = Path(
             os.environ.get("CCDASH_CLAUDE_DIR", str(home_dir / ".claude"))
         ).resolve()
-        codex_dir = Path(
-            os.environ.get("CCDASH_CODEX_DIR", str(home_dir / ".codex"))
-        ).resolve()
-        agy_dir = Path(
-            os.environ.get("CCDASH_AGY_DIR", str(home_dir / ".gemini" / "antigravity-cli"))
-        ).resolve()
         tmux_socket = os.environ.get("CCDASH_TMUX_SOCKET", "ccdash").strip() or "ccdash"
         web_host = os.environ.get("CCDASH_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
         web_port = int(os.environ.get("CCDASH_WEB_PORT", "18799"))
@@ -50,8 +37,6 @@ class CCDashConfig:
             data_dir=data_dir,
             db_path=data_dir / "ccdash.sqlite",
             claude_dir=claude_dir,
-            codex_dir=codex_dir,
-            agy_dir=agy_dir,
             tmux_socket=tmux_socket,
             web_host=web_host,
             web_port=web_port,

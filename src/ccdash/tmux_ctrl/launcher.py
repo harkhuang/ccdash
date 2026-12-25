@@ -1,12 +1,9 @@
-"""多端共享的唯一入口：在用户原有终端里“原生”启动 claude / codex / agy，并让 Web 与其他终端共享同一个会话。
+"""多端共享的唯一入口：在用户原有终端里“原生”启动 claude，并让 Web 与其他终端实时同步同一个原生会话。
 
 用法（用户无需记任何 ccdash 命令）：
-    claude            # 与原来完全一样地使用；背后跑在专用 tmux(-L ccdash) 里，网页即刻可见、可发消息
-    ccdash ls         # 列出所有共享中的会话
+    claude            # 与原来完全一样地使用；背后跑在专用 tmux(-L ccdash) 里，Web 页面即刻打开一模一样的同步终端
+    ccdash ls         # 列出所有共享中的 Claude 会话
     ccdash attach     # 在另一个终端加入同一个会话（Ctrl-b d 脱离，会话不结束）
-
-原理：PATH 中的 shim（`ccdash setup` 安装）调用 `ccdash run <provider> ...`；
-本模块决定“共享启动”还是“原样直通”，直通条件见 `passthrough_reason`。
 """
 
 from __future__ import annotations
@@ -24,11 +21,11 @@ from typing import Optional
 from ..config import CCDashConfig
 from .server import TmuxController, TmuxError
 
-PROVIDERS = ("claude", "codex", "agy")
+PROVIDERS = ("claude",)
 SHIM_MARKER = "# ccdash-shim"
-_PREFIX = {"claude": "cc", "codex": "cx", "agy": "ag"}
+_PREFIX = {"claude": "cc"}
 
-# 非交互/管理类调用：原样直通，绝不放进 tmux（否则 `claude -p`、`codex exec`、管道、脚本都会被破坏）
+# 非交互/管理类调用：原样直通，绝不放进 tmux（否则 `claude -p`、管道、脚本都会被破坏）
 _PASSTHROUGH_FLAGS = {"-p", "--print", "-h", "--help", "-v", "-V", "--version"}
 _SUBCOMMANDS = {
     "claude": {
@@ -36,13 +33,6 @@ _SUBCOMMANDS = {
         "install", "logs", "mcp", "plugin", "plugins", "purge", "setup-token", "update", "upgrade",
         "migrate-installer", "config", "project", "help", "stop", "kill", "respawn", "rm", "ps",
     },
-    "codex": {
-        "agents", "exec", "e", "review", "login", "logout", "mcp", "plugin", "app-server",
-        "remote-control", "completion", "update", "doctor", "sandbox", "debug", "queue", "archive",
-        "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server", "features",
-        "help", "mcp-server", "apply", "cloud", "proto",
-    },
-    "agy": {"help", "version", "update", "login", "logout", "auth", "mcp", "config", "doctor"},
 }
 
 
@@ -109,9 +99,9 @@ def _attach(ctrl: TmuxController, name: str) -> int:
 
 
 def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
-    """`ccdash run <provider> [args...]`：原生启动 agent，并默认共享给 Web 与其他终端。"""
+    """`ccdash run claude [args...]`：原生启动 claude，并默认共享给 Web 与其他终端。"""
     if provider not in PROVIDERS:
-        print(f"ccdash: 不支持的 agent: {provider}", file=sys.stderr)
+        print(f"ccdash: 仅支持 claude（不支持 {provider}）", file=sys.stderr)
         return 2
     real = resolve_real_binary(provider, config)
     if not real:
@@ -119,7 +109,7 @@ def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
         return 127
 
     if passthrough_reason(config, provider, args) is not None:
-        os.execv(real, [real, *args])  # 完全原样，不返回
+        os.execv(real, [real, *args])
 
     ctrl = TmuxController(config)
     cwd = os.getcwd()
@@ -129,7 +119,7 @@ def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
     for k, v in os.environ.items():
         if k in ("TMUX", "TMUX_PANE") or "\n" in v or "=" in k or not k:
             continue
-        env_flags += ["-e", f"{k}={v}"]  # 显式传递，避免长驻 tmux server 的旧环境变量污染
+        env_flags += ["-e", f"{k}={v}"]
     env_flags += ["-e", "CCDASH_SHARED=1"]
 
     try:
@@ -146,7 +136,7 @@ def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
 
     _attach(ctrl, name)
     if ctrl.has_session(name)[0]:
-        print(f"[ccdash] 已脱离，{provider} 仍在后台运行。重新接入: ccdash attach {name}", file=sys.stderr)
+        print(f"[ccdash] 已脱离，claude 仍在后台运行。重新接入: ccdash attach {name}", file=sys.stderr)
     return 0
 
 
@@ -159,24 +149,23 @@ def list_sessions(config: CCDashConfig) -> list[dict[str, str]]:
         return out
     for line in proc.stdout.splitlines():
         p = line.split("\t")
-        if len(p) < 5:
+        if len(p) < 5 or not p[0].startswith("cc-"):
             continue
-        prov = next((k for k, v in _PREFIX.items() if p[0].startswith(v + "-")), "?")
-        out.append({"name": p[0], "provider": prov, "clients": p[1], "created": p[2], "cwd": p[3]})
+        out.append({"name": p[0], "provider": "claude", "clients": p[1], "created": p[2], "cwd": p[3]})
     return out
 
 
 def _fmt_sessions(rows: list[dict[str, str]]) -> str:
-    lines = [f"{'NAME':<30} {'AGENT':<7} {'终端数':<5} CWD"]
+    lines = [f"{'NAME':<30} {'终端数':<5} CWD"]
     for r in rows:
-        lines.append(f"{r['name']:<30} {r['provider']:<7} {r['clients']:<6} {r['cwd']}")
+        lines.append(f"{r['name']:<30} {r['clients']:<6} {r['cwd']}")
     return "\n".join(lines)
 
 
 def cmd_ls(config: CCDashConfig) -> int:
     rows = list_sessions(config)
     if not rows:
-        print("当前没有共享中的会话。直接运行 claude / codex 即可创建（需先执行一次 ccdash setup）。")
+        print("当前没有共享中的 Claude 会话。直接运行 claude 即可创建（需先执行一次 ccdash setup）。")
         return 0
     print(_fmt_sessions(rows))
     return 0
@@ -185,7 +174,7 @@ def cmd_ls(config: CCDashConfig) -> int:
 def cmd_attach(config: CCDashConfig, query: Optional[str]) -> int:
     rows = list_sessions(config)
     if not rows:
-        print("当前没有可接入的共享会话。", file=sys.stderr)
+        print("当前没有可接入的共享 Claude 会话。", file=sys.stderr)
         return 1
     if query:
         exact = [r for r in rows if r["name"] == query]
@@ -200,7 +189,7 @@ def cmd_attach(config: CCDashConfig, query: Optional[str]) -> int:
             print(f"匹配到多个会话，请指定名称：\n{_fmt_sessions(hits)}", file=sys.stderr)
             return 2
         for i, r in enumerate(hits, 1):
-            print(f"  {i}. {r['name']:<30} {r['provider']:<7} {r['cwd']}")
+            print(f"  {i}. {r['name']:<30} {r['cwd']}")
         try:
             idx = int(input("接入哪个？序号: ").strip()) - 1
             target = hits[idx]
@@ -215,6 +204,7 @@ def cmd_attach(config: CCDashConfig, query: Optional[str]) -> int:
 
 _RC_START = "# >>> ccdash shims >>>"
 _RC_END = "# <<< ccdash shims <<<"
+_EXEC_ZSH_RE = re.compile(r"^([ \t]*if\b[^\n]*zsh[^\n]*\n(?:.*\n)*?[ \t]*exec[ \t]+\S*zsh\b)", re.M)
 
 
 def _rc_files(config: CCDashConfig) -> list[Path]:
@@ -225,6 +215,17 @@ def _strip_block(text: str) -> str:
     return re.sub(rf"\n?{re.escape(_RC_START)}.*?{re.escape(_RC_END)}\n?", "\n", text, flags=re.S)
 
 
+def _inject_block(rc_path: Path, old_text: str, block: str) -> str:
+    cleaned = _strip_block(old_text)
+    if rc_path.name == ".bashrc":
+        # 若 .bashrc 在交互模式下直接 exec zsh，必须把 PATH 放在 exec zsh 之前，否则 bash->zsh 切换前不生效
+        m = _EXEC_ZSH_RE.search(cleaned)
+        if m:
+            pos = m.start()
+            return cleaned[:pos].rstrip() + "\n\n" + block + "\n" + cleaned[pos:].lstrip("\n")
+    return cleaned.rstrip() + ("\n\n" if cleaned.strip() else "") + block
+
+
 def setup(config: CCDashConfig, uninstall: bool = False) -> int:
     sdir = shim_dir(config)
     rcs = [p for p in _rc_files(config) if p.exists() or p.name == ".bashrc"]
@@ -233,28 +234,30 @@ def setup(config: CCDashConfig, uninstall: bool = False) -> int:
         for rc in rcs:
             if rc.exists():
                 rc.write_text(_strip_block(rc.read_text(encoding="utf-8")).rstrip() + "\n", encoding="utf-8")
-        print("已移除 claude/codex/agy 共享 shim 与 shell 配置（正在运行的会话不受影响）。")
+        print("已移除 claude 共享 shim 与 shell 配置（正在运行的会话不受影响）。")
         return 0
 
     sdir.mkdir(parents=True, exist_ok=True)
-    made = []
-    for prov in PROVIDERS:
-        if not resolve_real_binary(prov, config):
-            continue
-        shim = sdir / prov
-        shim.write_text(
-            f'#!/bin/sh\n{SHIM_MARKER}\nexec "{sys.executable}" -m ccdash.cli run {prov} "$@"\n', encoding="utf-8"
-        )
-        shim.chmod(0o755)
-        made.append(prov)
-    if not made:
-        print("未在 PATH 中找到 claude / codex / agy，未安装任何 shim。", file=sys.stderr)
+    # 清理旧版本遗留的非 claude shim
+    for obsolete in ("codex", "agy"):
+        obs_path = sdir / obsolete
+        if obs_path.exists():
+            obs_path.unlink()
+
+    if not resolve_real_binary("claude", config):
+        print("未在 PATH 中找到 claude，未安装 shim。", file=sys.stderr)
         return 1
+
+    shim = sdir / "claude"
+    shim.write_text(
+        f'#!/bin/sh\n{SHIM_MARKER}\nexec "{sys.executable}" -m ccdash.cli run claude "$@"\n', encoding="utf-8"
+    )
+    shim.chmod(0o755)
 
     block = f'{_RC_START}\nexport PATH="{sdir}:$PATH"\n{_RC_END}\n'
     for rc in rcs:
         old = rc.read_text(encoding="utf-8") if rc.exists() else ""
-        rc.write_text(_strip_block(old).rstrip() + "\n\n" + block, encoding="utf-8")
-    print(f"已为 {', '.join(made)} 安装共享 shim（{sdir}）并写入 shell 配置。")
-    print("打开一个新终端（或 `source ~/.bashrc`）后，直接运行 claude / codex 即可：网页与其他终端自动共享。")
+        rc.write_text(_inject_block(rc, old, block), encoding="utf-8")
+    print(f"已为 claude 安装共享 shim（{sdir}）并写入 shell 配置。")
+    print("打开新终端（或重新加载 shell）后，直接运行 claude 即可在终端与 Web 页面实时同步。")
     return 0

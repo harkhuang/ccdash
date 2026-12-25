@@ -74,7 +74,7 @@ CODEX_APPROVAL_SCREEN = (
 )
 
 
-def test_screen_analyzer_claude_and_codex_idle_draft_approval_copymode():
+def test_screen_analyzer_claude_idle_draft_approval_copymode():
     base_flags = {"pane_dead": False, "pane_in_mode": False, "cursor_x": 2, "cursor_y": 29}
 
     # Claude 空闲 placeholder -> 可安全输入
@@ -91,19 +91,9 @@ def test_screen_analyzer_claude_and_codex_idle_draft_approval_copymode():
     ready, draft, inter, code, _ = analyze_pane_screen("claude", CLAUDE_TRUST_PROMPT, base_flags)
     assert (ready, draft, inter, code) == (False, False, True, "interactive_prompt")
 
-    # Codex 空闲 placeholder -> 可安全输入
+    # 非 Claude provider -> 不支持
     ready, draft, inter, code, _ = analyze_pane_screen("codex", CODEX_IDLE_SCREEN, base_flags)
-    assert (ready, draft, inter, code) == (True, False, False, "ready")
-
-    # Codex 未提交草稿 -> 禁止
-    ready, draft, inter, code, _ = analyze_pane_screen(
-        "codex", CODEX_DRAFT_SCREEN, {**base_flags, "cursor_x": 14}
-    )
-    assert (ready, draft, inter, code) == (False, True, False, "uncommitted_draft")
-
-    # Codex 审批弹窗 -> 禁止
-    ready, draft, inter, code, _ = analyze_pane_screen("codex", CODEX_APPROVAL_SCREEN, base_flags)
-    assert (ready, draft, inter, code) == (False, False, True, "interactive_prompt")
+    assert (ready, draft, inter, code) == (False, False, False, "unsupported_provider")
 
     # tmux copy-mode -> 禁止
     ready, draft, inter, code, _ = analyze_pane_screen(
@@ -162,20 +152,13 @@ def _setup_mock_env(tmp_path: Path):
     home = tmp_path / "home"
     data = tmp_path / "data"
     claude_dir = home / ".claude"
-    codex_dir = home / ".codex"
-    for d in (
-        claude_dir / "sessions",
-        claude_dir / "projects" / "-workspace-Atlas",
-        codex_dir / "sessions" / "2026" / "12" / "22",
-        codex_dir / "thread-writer-locks",
-        data / "managed",
-    ):
+    for d in (claude_dir / "sessions", claude_dir / "projects" / "-workspace-Atlas", data):
         d.mkdir(parents=True, exist_ok=True)
 
     now_ms = int(time.time() * 1000) - 60_000
     sid_c_ok = "bidir111-1111-4aaa-8bbb-0000000000c1"
     sid_c_busy = "bidir111-2222-4aaa-8bbb-0000000000c2"
-    sid_x_wait = "01977700-1111-7aaa-8bbb-0000000000x1"
+    sid_c_wait = "bidir111-3333-4aaa-8bbb-0000000000c3"
 
     c_ok_path = claude_dir / "projects" / "-workspace-Atlas" / f"{sid_c_ok}.jsonl"
     c_ok_path.write_text(
@@ -216,6 +199,7 @@ def _setup_mock_env(tmp_path: Path):
     for pid, ps, sid, st in (
         (41001, "81001", sid_c_ok, "idle"),
         (41002, "81002", sid_c_busy, "busy"),
+        (41003, "81003", sid_c_wait, "waiting"),
     ):
         (claude_dir / "sessions" / f"{pid}.json").write_text(
             json.dumps(
@@ -233,36 +217,22 @@ def _setup_mock_env(tmp_path: Path):
             encoding="utf-8",
         )
 
-    (codex_dir / "thread-writer-locks" / f"{sid_x_wait}.lock").write_text("lock", encoding="utf-8")
-    x_wait_path = codex_dir / "sessions" / "2026" / "12" / "22" / f"rollout-2026-12-22T12-00-00-{sid_x_wait}.jsonl"
-    x_wait_path.write_text(
-        "\n".join(
-            json.dumps(r, ensure_ascii=False)
-            for r in [
-                {"timestamp": now_ms, "type": "session_meta", "payload": {"id": sid_x_wait, "cwd": "/workspace/Atlas"}},
-                {"timestamp": now_ms + 1000, "type": "event_msg", "payload": {"type": "request_user_input", "reason": "等待审批执行命令"}},
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
     procs = [
         ProcInfo(pid=41001, ppid=1, state="S", proc_start="81001", tty="/dev/pts/41", cwd="/workspace/Atlas", cmdline="claude", argv=["claude"]),
         ProcInfo(pid=41002, ppid=1, state="S", proc_start="81002", tty="/dev/pts/42", cwd="/workspace/Atlas", cmdline="claude", argv=["claude"]),
-        ProcInfo(pid=41003, ppid=1, state="S", proc_start="81003", tty="/dev/pts/43", cwd="/workspace/Atlas", cmdline="/usr/bin/codex", argv=["/usr/bin/codex"], open_fds=[str(codex_dir / "thread-writer-locks" / f"{sid_x_wait}.lock")]),
+        ProcInfo(pid=41003, ppid=1, state="S", proc_start="81003", tty="/dev/pts/43", cwd="/workspace/Atlas", cmdline="claude", argv=["claude"]),
     ]
     panes = [
         TmuxPaneInfo("cc-ok", "0", "%41", "/dev/pts/41", 41001, "claude", "/workspace/Atlas"),
         TmuxPaneInfo("cc-busy", "0", "%42", "/dev/pts/42", 41002, "claude", "/workspace/Atlas"),
-        TmuxPaneInfo("cx-wait", "0", "%43", "/dev/pts/43", 41003, "codex", "/workspace/Atlas"),
+        TmuxPaneInfo("cc-wait", "0", "%43", "/dev/pts/43", 41003, "claude", "/workspace/Atlas"),
     ]
     tmux = MockSendTmux("ccdash-mock-send", panes)
     tmux.screens["%41"] = [CLAUDE_IDLE_SCREEN]
     tmux.flags["%41"] = [{"pane_dead": False, "pane_in_mode": False, "cursor_x": 2, "cursor_y": 29}]
     tmux.screens["%42"] = [CLAUDE_IDLE_SCREEN]
     tmux.flags["%42"] = [{"pane_dead": False, "pane_in_mode": False, "cursor_x": 2, "cursor_y": 29}]
-    tmux.screens["%43"] = [CODEX_APPROVAL_SCREEN]
+    tmux.screens["%43"] = [CLAUDE_TRUST_PROMPT]
     tmux.flags["%43"] = [{"pane_dead": False, "pane_in_mode": False, "cursor_x": 2, "cursor_y": 10}]
 
     alive_map = {(p.pid, p.proc_start): p for p in procs}
@@ -272,7 +242,6 @@ def _setup_mock_env(tmp_path: Path):
         data_dir=data,
         db_path=data / "ccdash.sqlite",
         claude_dir=claude_dir,
-        codex_dir=codex_dir,
         tmux_socket="ccdash-mock-send",
         web_host="127.0.0.1",
         web_port=18895,
@@ -285,7 +254,7 @@ def _setup_mock_env(tmp_path: Path):
     )
     svc.sender = SessionSender(svc, confirm_timeout_ms=150, stable_check_ms=10)
     app = create_app(cfg, service=svc, write_token="test-secret-token")
-    return cfg, svc, tmux, alive_map, app, sid_c_ok, sid_c_busy, sid_x_wait, c_ok_path
+    return cfg, svc, tmux, alive_map, app, sid_c_ok, sid_c_busy, sid_c_wait, c_ok_path
 
 
 def test_security_auth_origin_idempotency_timeout_and_guards(tmp_path: Path):
@@ -325,7 +294,7 @@ def test_security_auth_origin_idempotency_timeout_and_guards(tmp_path: Path):
     assert r_busy.json()["code"] == "agent_working"
 
     r_wait = client.post(
-        f"/api/sessions/codex/{sid_x_wait}/send",
+        f"/api/sessions/claude/{sid_x_wait}/send",
         headers=headers,
         json={"text": "审批中", "client_request_id": "req-wait-1"},
     )
@@ -543,19 +512,12 @@ finally:
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None or sys.platform == "win32", reason="requires Linux tmux")
-def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(tmp_path: Path):
+def test_real_tmux_e2e_claude_multiline_isolation_3_rounds_and_close_web(tmp_path: Path):
     sock = f"ccdash-bidir-{uuid.uuid4().hex[:8]}"
     home = tmp_path / "home"
     data = tmp_path / "data"
     claude_dir = home / ".claude"
-    codex_dir = home / ".codex"
-    for d in (
-        claude_dir / "sessions",
-        claude_dir / "projects" / "-workspace-Atlas",
-        codex_dir / "sessions" / "2026" / "12" / "22",
-        codex_dir / "thread-writer-locks",
-        data / "managed",
-    ):
+    for d in (claude_dir / "sessions", claude_dir / "projects" / "-workspace-Atlas", data):
         d.mkdir(parents=True, exist_ok=True)
 
     agent_script = tmp_path / "fake_agent.py"
@@ -563,27 +525,18 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
 
     sid_c1 = "e2e11111-1111-4aaa-8bbb-0000000000c1"
     sid_c2 = "e2e11111-2222-4aaa-8bbb-0000000000c2"
-    sid_x1 = "019e2e00-1111-7aaa-8bbb-0000000000x1"
 
     c1_jsonl = claude_dir / "projects" / "-workspace-Atlas" / f"{sid_c1}.jsonl"
     c2_jsonl = claude_dir / "projects" / "-workspace-Atlas" / f"{sid_c2}.jsonl"
-    x1_jsonl = codex_dir / "sessions" / "2026" / "12" / "22" / f"rollout-2026-12-22T12-00-00-{sid_x1}.jsonl"
     now_ms = int(time.time() * 1000) - 10_000
     c1_jsonl.write_text("", encoding="utf-8")
     c2_jsonl.write_text("", encoding="utf-8")
-    x1_jsonl.write_text(
-        json.dumps({"timestamp": now_ms, "type": "session_meta", "payload": {"id": sid_x1, "cwd": "/workspace/Atlas", "git": {"branch": "feat/bidir"}}}) + "\n",
-        encoding="utf-8",
-    )
-    lock_x1 = codex_dir / "thread-writer-locks" / f"{sid_x1}.lock"
-    lock_x1.write_text("lock", encoding="utf-8")
 
     cfg = CCDashConfig(
         home_dir=home,
         data_dir=data,
         db_path=data / "ccdash.sqlite",
         claude_dir=claude_dir,
-        codex_dir=codex_dir,
         tmux_socket=sock,
         web_host="127.0.0.1",
         web_port=18896,
@@ -591,22 +544,17 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
     tmux = TmuxController(cfg)
 
     try:
-        # 在真实隔离 tmux 启动同工程 /workspace/Atlas 的 3 个独立会话：Claude-1, Claude-2, Codex-1
         tmux.run(["new-session", "-d", "-x", "100", "-y", "24", "-s", "cc-1", f"{sys.executable} {agent_script} claude {sid_c1} {c1_jsonl} {claude_dir}/sessions/c1.json"])
         tmux.run(["new-session", "-d", "-x", "100", "-y", "24", "-s", "cc-2", f"{sys.executable} {agent_script} claude {sid_c2} {c2_jsonl} {claude_dir}/sessions/c2.json"])
-        tmux.run(["new-session", "-d", "-x", "100", "-y", "24", "-s", "cx-1", f"{sys.executable} {agent_script} codex {sid_x1} {x1_jsonl}"])
         time.sleep(0.8)
 
         panes = {p.session_name: p for p in tmux.list_panes()}
-        assert set(panes.keys()) >= {"cc-1", "cc-2", "cx-1"}
+        assert set(panes.keys()) >= {"cc-1", "cc-2"}
 
-        # 为 3 个真实进程写入真实 proc_start 登记，并构造 proc_scanner 识别这 3 个真实隔离进程
         all_os_procs = {p.pid: p for p in scan_user_processes()}
         p_c1 = all_os_procs[panes["cc-1"].pane_pid]
         p_c2 = all_os_procs[panes["cc-2"].pane_pid]
-        p_x1 = all_os_procs[panes["cx-1"].pane_pid]
 
-        # 改写登记文件按真实 PID 命名（与 Claude 真实机制一致）
         for pid, ps, sid in ((p_c1.pid, p_c1.proc_start, sid_c1), (p_c2.pid, p_c2.proc_start, sid_c2)):
             (claude_dir / "sessions" / f"{pid}.json").write_text(
                 json.dumps(
@@ -627,11 +575,7 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
         def _scan_lab_procs() -> list[ProcInfo]:
             live = {p.pid: p for p in scan_user_processes()}
             out: list[ProcInfo] = []
-            for base_p, cmd_fake, fds in (
-                (p_c1, "claude", []),
-                (p_c2, "claude", []),
-                (p_x1, "/usr/bin/codex", [str(lock_x1)]),
-            ):
+            for base_p in (p_c1, p_c2):
                 cur = live.get(base_p.pid)
                 if cur and cur.proc_start == base_p.proc_start:
                     out.append(
@@ -642,9 +586,8 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
                             proc_start=cur.proc_start,
                             tty=cur.tty,
                             cwd="/workspace/Atlas",
-                            cmdline=cmd_fake,
-                            argv=[cmd_fake],
-                            open_fds=fds,
+                            cmdline="claude",
+                            argv=["claude"],
                         )
                     )
             return out
@@ -655,7 +598,6 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
         headers = {"X-CCDash-Token": "e2e-write-token", "Origin": "http://127.0.0.1:18896"}
 
         with TestClient(app) as client:
-            # 1. 验证 Claude-2 发送含中文、英文、多行、代码块和特殊字符，且绝不串发到同工程 Claude-1 / Codex-1
             complex_payload = (
                 "第一行：请检查 `router.py` 中的 $HOME 与 '单引号' \"双引号\" | grep & test\n"
                 "```python\n"
@@ -672,7 +614,6 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
             assert r.status_code == 200, r.text
             assert r.json()["dispatch"]["status"] == "delivered"
 
-            # 轮询确认 1 秒内完成落盘、展示并流转至 completed
             completed = False
             for _ in range(25):
                 res_m = client.get(f"/api/sessions/claude/{sid_c2}/messages").json()
@@ -684,39 +625,36 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
                     break
                 time.sleep(0.05)
             elapsed_ms = (time.perf_counter() - t_start) * 1000
-            assert completed, "Claude-2 未在预期内确认接收并完成"
+            assert completed
             assert elapsed_ms < 1500
 
-            # 核对同工程 Claude-1 和 Codex-1 完全未串发
+            # 核对同工程 Claude-1 完全未串发
             assert len(client.get(f"/api/sessions/claude/{sid_c1}/messages").json()["messages"]) == 0
-            assert len(client.get(f"/api/sessions/codex/{sid_x1}/messages").json()["messages"]) == 0
 
-            # 2. 验证 Codex 连续三轮双端对话自动同步（含特殊字符 $VAR 与中文多行）
+            # 验证 Claude-1 连续三轮双端对话自动同步
             for rnd in range(1, 4):
-                txt = f"Codex 第 {rnd} 轮：验证多行与变量 $PATH\n第二行 `code_{rnd}`"
-                r_x = client.post(
-                    f"/api/sessions/codex/{sid_x1}/send",
+                txt = f"Claude 第 {rnd} 轮：验证多行与变量 $PATH\n第二行 `code_{rnd}`"
+                r_c = client.post(
+                    f"/api/sessions/claude/{sid_c1}/send",
                     headers=headers,
-                    json={"text": txt, "client_request_id": f"e2e-codex-r{rnd}"},
+                    json={"text": txt, "client_request_id": f"e2e-claude-r{rnd}"},
                 )
-                assert r_x.status_code == 200, r_x.text
+                assert r_c.status_code == 200, r_c.text
                 ok_rnd = False
                 for _ in range(30):
-                    mx = client.get(f"/api/sessions/codex/{sid_x1}/messages").json()
-                    if mx["dispatches"] and mx["dispatches"][0]["status"] == "completed":
+                    mc = client.get(f"/api/sessions/claude/{sid_c1}/messages").json()
+                    if mc["dispatches"] and mc["dispatches"][0]["status"] == "completed":
                         ok_rnd = True
                         break
                     time.sleep(0.05)
-                assert ok_rnd, f"Codex 第 {rnd} 轮未完成回执确认"
+                assert ok_rnd, f"Claude 第 {rnd} 轮未完成回执确认"
 
-            final_x = client.get(f"/api/sessions/codex/{sid_x1}/messages").json()["messages"]
-            assert len([m for m in final_x if m["role"] == "user"]) == 3
-            assert len([m for m in final_x if m["role"] == "assistant"]) == 3
+            final_c1 = client.get(f"/api/sessions/claude/{sid_c1}/messages").json()["messages"]
+            assert len([m for m in final_c1 if m["role"] == "user"]) == 3
+            assert len([m for m in final_c1 if m["role"] == "assistant"]) == 3
 
-        # 3. 关闭 Web TestClient 后，核验原始 tmux 中的 3 个 Agent 进程依然存活！
         live_after = {p.pid for p in scan_user_processes()}
         assert p_c1.pid in live_after
         assert p_c2.pid in live_after
-        assert p_x1.pid in live_after
     finally:
         tmux.run(["kill-server"])

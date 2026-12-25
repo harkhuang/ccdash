@@ -9,6 +9,9 @@ BIN_DIR="$HOME/.local/bin"
 echo "[CCDash] 安装目录: $ROOT_DIR"
 mkdir -p "$BIN_DIR" "$HOME/.local/share/ccdash"
 
+# 清理旧版本遗留别名
+rm -f "$BIN_DIR/ccstart" "$BIN_DIR/cxstart" "$BIN_DIR/agystart"
+
 # 1. Python 虚拟环境与依赖安装
 if [ ! -d "$VENV_DIR" ]; then
   if command -v uv >/dev/null 2>&1; then
@@ -32,12 +35,12 @@ exec "$VENV_DIR/bin/python" -m ccdash.cli "\$@"
 EOF
 chmod +x "$BIN_DIR/ccdash"
 
-# 共享 shim：之后在任意终端直接运行 claude / codex / agy 即自动共享给网页与其他终端
-"$BIN_DIR/ccdash" setup || echo "[CCDash] 提示：未找到 claude/codex，稍后安装后再运行 ccdash setup"
+# 安装 claude 共享 shim：之后在任意终端直接运行 claude 即自动与 Web 页面和其他终端实时同步
+"$BIN_DIR/ccdash" setup || echo "[CCDash] 提示：未找到 claude，稍后安装后再运行 ccdash setup"
 
-# 3. 构建 Web 前端（React + TypeScript + Vite）
+# 3. 构建 Web 前端（React + TypeScript + xterm.js + Vite）
 if [ -d "$ROOT_DIR/web" ] && command -v npm >/dev/null 2>&1; then
-  echo "[CCDash] 构建 Web Dashboard..."
+  echo "[CCDash] 构建 Web 前端..."
   (
     cd "$ROOT_DIR/web"
     if [ ! -d node_modules ]; then
@@ -47,8 +50,8 @@ if [ -d "$ROOT_DIR/web" ] && command -v npm >/dev/null 2>&1; then
   )
 fi
 
-# 4. 启动/重启远端 Web 后台服务（仅监听 127.0.0.1:18787）
+# 4. 启动/重启远端 Web 后台服务（默认监听 127.0.0.1:18799）
 chmod +x "$ROOT_DIR/scripts/ccdash-service.sh" "$ROOT_DIR/scripts/uninstall-remote.sh"
 "$ROOT_DIR/scripts/ccdash-service.sh" restart
 
-echo "[CCDash] 安装完成。打开新终端后直接运行 claude / codex 即可共享；ccdash ls 查看会话。"
+echo "[CCDash] 安装完成。新开终端直接运行 claude 即可在终端与 Web 页面 1:1 实时同步。"

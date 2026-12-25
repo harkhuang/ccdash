@@ -11,9 +11,13 @@ import {
   History,
   Loader2,
   Menu,
+  MessageSquareText,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Send,
   Sparkles,
+  Terminal,
   User,
   Wrench,
   X,
@@ -31,11 +35,11 @@ import type {
   MessageDispatch,
   MessageItem,
   Project,
-  Provider,
   RuntimeStatus,
   SendCapability,
   Session,
 } from '../types'
+import { LiveTerminal } from './LiveTerminal'
 import { MarkdownView } from './MarkdownView'
 import '../styles/reader.css'
 
@@ -253,12 +257,13 @@ export const MessagesPage: React.FC<Props> = ({
   onReadUpdated,
   onRegisterLeaveAck,
 }) => {
-  // 筛选状态：全部 / 在线 / 可回复 / 未读 + 搜索 + 提供方 + 工程
+  // 筛选状态：全部 / 在线 / 已同步 / 未读 + 搜索 + 工程
   const [search, setSearch] = useState('')
   const [scopeFilter, setScopeFilter] = useState<SessionScopeFilter>('all')
-  const [providerFilter, setProviderFilter] = useState<'all' | Provider>('all')
   const [projectFilter, setProjectFilter] = useState<string>('ALL')
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [railCollapsed, setRailCollapsed] = useState(false)
+  const [viewMode, setViewMode] = useState<'terminal' | 'reader'>('terminal')
 
   // 阅读流状态
   const [messages, setMessages] = useState<MessageItem[]>([])
@@ -311,13 +316,23 @@ export const MessagesPage: React.FC<Props> = ({
     activeSessionRef.current = activeSession
   }, [activeSession])
 
+  // 切换会话时：在线已共享会话默认直接呈现 1:1 原生同步终端；历史或未共享会话展示对话记录
+  useEffect(() => {
+    if (!activeSession) return
+    if (activeSession.is_online && activeSession.can_jump) {
+      setViewMode('terminal')
+    } else {
+      setViewMode('reader')
+    }
+  }, [activeSession?.stable_key, activeSession?.is_online, activeSession?.can_jump])
+
   const scopeCounts = useMemo(() => {
     let online = 0
     let replyable = 0
     let unread = 0
     for (const s of sessions) {
       if (s.is_online) online += 1
-      if (s.send_capability?.can_send) replyable += 1
+      if (s.is_online && s.can_jump) replyable += 1
       if (s.is_unread) unread += 1
     }
     return { all: sessions.length, online, replyable, unread }
@@ -326,19 +341,18 @@ export const MessagesPage: React.FC<Props> = ({
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase()
     return sessions.filter((s) => {
-      if (providerFilter !== 'all' && s.provider !== providerFilter) return false
       if (projectFilter !== 'ALL' && s.project_key !== projectFilter) return false
       const isSelected = s.stable_key === activeSession?.stable_key
       if (scopeFilter === 'online' && !s.is_online) return false
-      if (scopeFilter === 'replyable' && !s.send_capability?.can_send) return false
+      if (scopeFilter === 'replyable' && !(s.is_online && s.can_jump)) return false
       if (scopeFilter === 'unread' && !s.is_unread && !isSelected) return false
       if (q) {
-        const hay = `${s.project_name} ${s.provider} ${s.session_id} ${s.git_branch || ''} ${s.title} ${s.latest_summary}`.toLowerCase()
+        const hay = `${s.project_name} ${s.session_id} ${s.git_branch || ''} ${s.title} ${s.latest_summary}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [sessions, providerFilter, projectFilter, scopeFilter, search, activeSession?.stable_key])
+  }, [sessions, projectFilter, scopeFilter, search, activeSession?.stable_key])
 
   const nextUnreadSession = useMemo(() => {
     if (sessions.length === 0) return null
@@ -450,8 +464,12 @@ export const MessagesPage: React.FC<Props> = ({
     setStreamDisconnected(false)
     isAtBottomRef.current = true
 
-    if (!activeSession) {
+    if (!activeSession || viewMode === 'terminal') {
       setLoading(false)
+      if (activeSession) {
+        setLiveStatus(activeSession.status)
+        setLiveStatusReason(activeSession.status_reason || '')
+      }
       return
     }
 
@@ -558,7 +576,7 @@ export const MessagesPage: React.FC<Props> = ({
       cancelled = true
       es.close()
     }
-  }, [activeSession?.stable_key])
+  }, [activeSession?.stable_key, viewMode])
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -838,13 +856,13 @@ export const MessagesPage: React.FC<Props> = ({
           )}
         </div>
 
-        {/* 四档筛选：全部 / 在线 / 可回复 / 未读 */}
+        {/* 四档筛选：全部 / 在线 / 已同步 / 未读 */}
         <div className="grid grid-cols-4 gap-1 text-[11.5px]" role="group" aria-label="会话范围筛选">
           {(
             [
               { id: 'all', label: '全部', count: scopeCounts.all, activeCls: 'border-[#58e1c3] bg-[#14302f] text-[#58e1c3]' },
               { id: 'online', label: '在线', count: scopeCounts.online, activeCls: 'border-[#60a5fa] bg-[#142538] text-[#93c5fd]' },
-              { id: 'replyable', label: '可回复', count: scopeCounts.replyable, activeCls: 'border-[#22c55e] bg-[#12301f] text-[#6ee7a0]' },
+              { id: 'replyable', label: '同步', count: scopeCounts.replyable, activeCls: 'border-[#22c55e] bg-[#12301f] text-[#6ee7a0]' },
               { id: 'unread', label: '未读', count: scopeCounts.unread, activeCls: 'border-[#ffba64] bg-[#ffba64] text-[#241809]' },
             ] as const
           ).map((tab) => {
@@ -881,23 +899,6 @@ export const MessagesPage: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <div className="inline-flex shrink-0 overflow-hidden rounded-[5px] border border-[#2c3842] bg-[#0b1015] text-[12px]">
-            {(['all', 'claude', 'codex', 'agy'] as const).map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setProviderFilter(p)}
-                className={`px-2 py-1 transition ${
-                  providerFilter === p
-                    ? 'bg-[#193033] font-semibold text-[#58e1c3]'
-                    : 'text-[#8c9da9] hover:text-white'
-                }`}
-              >
-                {p === 'all' ? '全部' : p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : 'Agy'}
-              </button>
-            ))}
-          </div>
-
           <select
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
@@ -920,14 +921,13 @@ export const MessagesPage: React.FC<Props> = ({
         {filteredSessions.length === 0 ? (
           <div className="px-4 py-10 text-center text-[13px] text-[#8495a5]">
             没有符合条件的会话
-            {(search || scopeFilter !== 'all' || providerFilter !== 'all' || projectFilter !== 'ALL') && (
+            {(search || scopeFilter !== 'all' || projectFilter !== 'ALL') && (
               <div className="mt-2">
                 <button
                   type="button"
                   onClick={() => {
                     setSearch('')
                     setScopeFilter('all')
-                    setProviderFilter('all')
                     setProjectFilter('ALL')
                   }}
                   className="ccr-txtbtn"
@@ -942,7 +942,7 @@ export const MessagesPage: React.FC<Props> = ({
             const isActive = activeSession?.stable_key === s.stable_key
             const st = STATUS_META[s.status] ?? STATUS_META.unknown
             const showStatusTag = st.prominent || s.status === 'idle' || s.status === 'closed'
-            const isReplyable = Boolean(s.send_capability?.can_send)
+            const isLiveShared = s.is_online && s.can_jump
             return (
               <button
                 key={s.stable_key}
@@ -953,26 +953,14 @@ export const MessagesPage: React.FC<Props> = ({
                 className={`ccr-session ${isActive ? 'is-active' : ''}`}
               >
                 <div className="flex items-center gap-1.5">
-                  <strong className="ccr-proj-name ccr-mono min-w-0 truncate text-[14.5px] font-semibold text-[#e1e8ed]">
+                  <strong className="ccr-proj-name ccr-mono min-w-0 truncate text-[14px] font-semibold text-[#e1e8ed]">
                     {s.project_name}
                   </strong>
-                  <span
-                    className={`ccr-provider ${
-                      s.provider === 'claude'
-                        ? 'ccr-provider-claude'
-                        : s.provider === 'codex'
-                        ? 'ccr-provider-codex'
-                        : 'ccr-provider-agy'
-                    }`}
-                  >
-                    {s.provider === 'claude' ? 'Claude' : s.provider === 'codex' ? 'Codex' : 'Agy'}
-                  </span>
-                  <time className="ccr-mono ml-auto shrink-0 text-[12px] text-[#7f909f]">
+                  <time className="ccr-mono ml-auto shrink-0 text-[11.5px] text-[#7f909f]">
                     {fmtRelativeTime(s.last_activity_ms)}
                   </time>
                 </div>
 
-                {/* 独立状态维度：未读/已读、运行状态、是否可安全回复 */}
                 <div className="mt-1.5 flex items-center gap-1.5">
                   {s.is_unread ? (
                     <span className="ccr-tag ccr-tag-unread">未读</span>
@@ -980,14 +968,14 @@ export const MessagesPage: React.FC<Props> = ({
                     <span className="ccr-tag ccr-tag-read">已读</span>
                   )}
                   {showStatusTag && <span className={`ccr-tag ${st.cls}`}>{st.label}</span>}
-                  {isReplyable ? (
-                    <span className="ccr-tag ccr-tag-replyable ml-auto">可回复</span>
-                  ) : !s.can_jump ? (
+                  {isLiveShared ? (
+                    <span className="ccr-tag ccr-tag-replyable ml-auto">原生同步</span>
+                  ) : s.is_online ? (
                     <span className="ml-auto text-[11px] text-[#6d7f8e]">未共享</span>
                   ) : null}
                 </div>
 
-                <p className="mt-1.5 truncate text-[13px] leading-snug text-[#a5b5c2]">
+                <p className="mt-1.5 truncate text-[12.5px] leading-snug text-[#a5b5c2]">
                   {s.latest_summary || s.title}
                 </p>
               </button>
@@ -1084,10 +1072,12 @@ export const MessagesPage: React.FC<Props> = ({
 
   return (
     <div className="ccr-workspace" data-testid="messages-reader-workspace">
-      {/* 桌面端固定左栏 */}
-      <aside className="ccr-aside ccr-aside-desktop" aria-label="会话列表">
-        {renderSessionRail(false)}
-      </aside>
+      {/* 桌面端可收起会话列表侧栏（最左侧全局导航栏始终在 App.tsx 固定保留） */}
+      {!railCollapsed && (
+        <aside className="ccr-aside ccr-aside-desktop" aria-label="会话列表">
+          {renderSessionRail(false)}
+        </aside>
+      )}
 
       {/* 窄屏滑出抽屉 */}
       {drawerOpen && (
@@ -1104,123 +1094,161 @@ export const MessagesPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* 右栏：阅读主工作区 */}
-      <section className="ccr-detail" data-testid="messages-reading-pane" aria-label="对话阅读区">
+      {/* 右栏：原生同步终端 / 对话阅读主工作区 */}
+      <section className="ccr-detail" data-testid="messages-reading-pane" aria-label="Claude 会话主工作区">
         {activeSession ? (
           <>
-            {/* 头部：严格两行 */}
-            <header className="ccr-topic">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setDrawerOpen(true)}
-                  className="ccr-txtbtn ccr-mobile-only"
-                  aria-label="打开会话列表"
-                >
-                  <Menu className="h-3.5 w-3.5" /> 列表
-                </button>
+            {/* 紧凑单行顶栏：把最大视口空间留给原生 Claude 终端 */}
+            <header className="flex flex-wrap items-center gap-2 border-b border-[#252f38] bg-[#10161c] px-3.5 py-2">
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                className="ccr-txtbtn ccr-mobile-only"
+                aria-label="打开会话列表"
+              >
+                <Menu className="h-3.5 w-3.5" /> 列表
+              </button>
 
-                <h1 className="ccr-mono min-w-0 truncate text-[19px] font-semibold tracking-tight text-[#eef4f8]">
-                  {activeSession.project_name}
-                </h1>
-
-                <span
-                  className={`ccr-provider ${
-                    activeSession.provider === 'claude'
-                      ? 'ccr-provider-claude'
-                      : activeSession.provider === 'codex'
-                      ? 'ccr-provider-codex'
-                      : 'ccr-provider-agy'
-                  }`}
-                >
-                  {activeSession.provider === 'claude'
-                    ? 'Claude'
-                    : activeSession.provider === 'codex'
-                    ? 'Codex'
-                    : 'Agy'}
-                </span>
-
-                <span
-                  title={liveStatusReason || activeSession.status_reason}
-                  className={`ccr-tag ${activeStatusMeta.cls}`}
-                >
-                  {activeStatusMeta.label}
-                </span>
-
-                {activeSession.is_unread ? (
-                  <span className="ccr-tag ccr-tag-unread">未读</span>
+              <button
+                type="button"
+                onClick={() => setRailCollapsed((v) => !v)}
+                className="hidden rounded p-1 text-[#8fa1b0] hover:bg-[#1c2630] hover:text-white md:inline-flex"
+                title={railCollapsed ? '展开会话切换栏' : '收起会话切换栏，放大终端宽度'}
+              >
+                {railCollapsed ? (
+                  <PanelLeftOpen className="h-4 w-4" />
                 ) : (
-                  <span className="ccr-tag ccr-tag-read">已读</span>
+                  <PanelLeftClose className="h-4 w-4" />
                 )}
+              </button>
 
-                {effectiveSendCap?.can_send && (
-                  <span className="ccr-tag ccr-tag-replyable">可回复</span>
-                )}
+              <h1 className="ccr-mono min-w-0 truncate text-[15px] font-semibold tracking-tight text-[#eef4f8]">
+                {activeSession.project_name}
+              </h1>
 
-                <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <span className="ccr-mono hidden items-center gap-1 truncate text-[12px] text-[#8ba0b0] sm:inline-flex">
+                <GitBranch className="h-3 w-3 shrink-0" />
+                <span className="truncate">{activeSession.git_branch || '无分支'}</span>
+              </span>
+
+              <span
+                title={liveStatusReason || activeSession.status_reason}
+                className={`ccr-tag ${activeStatusMeta.cls}`}
+              >
+                {activeStatusMeta.label}
+              </span>
+
+              <span className="ccr-mono hidden text-[12px] text-[#7c90a0] lg:inline">
+                SID {activeSession.session_id.slice(0, 8)} · {fmtTokens(activeSession.usage.total_tokens)} tokens
+              </span>
+
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                {/* 视图切换：原生同步终端 vs 对话记录 */}
+                <div className="inline-flex overflow-hidden rounded-md border border-[#2d3a46] bg-[#0b1015] text-[12px]">
                   <button
                     type="button"
-                    disabled={!nextUnreadSession}
-                    onClick={() => nextUnreadSession && switchToSession(nextUnreadSession.stable_key)}
-                    className="ccr-txtbtn"
-                    title={nextUnreadSession ? `跳到下一未读：${nextUnreadSession.project_name}` : '暂无其他未读会话'}
+                    data-testid="tab-live-terminal"
+                    onClick={() => setViewMode('terminal')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
+                      viewMode === 'terminal'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-[#8fa1b0] hover:text-white'
+                    }`}
                   >
-                    下一未读
+                    <Terminal className="h-3.5 w-3.5" />
+                    <span>原生终端</span>
                   </button>
-
                   <button
                     type="button"
-                    onClick={handleConfirmRead}
-                    className="ccr-txtbtn"
-                    title="按当前视野底边可见位置确认已读 (M)"
+                    data-testid="tab-reader"
+                    onClick={() => setViewMode('reader')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
+                      viewMode === 'reader'
+                        ? 'bg-[#193033] text-[#58e1c3]'
+                        : 'text-[#8fa1b0] hover:text-white'
+                    }`}
                   >
-                    <CheckCheck className="h-3.5 w-3.5" />
-                    <span className="ccr-hide-sm">确认已读</span>
+                    <MessageSquareText className="h-3.5 w-3.5" />
+                    <span>对话记录</span>
                   </button>
+                </div>
 
-                  {activeSession.can_jump ? (
+                {viewMode === 'reader' && (
+                  <>
                     <button
                       type="button"
-                      onClick={async () => {
-                        const ok = await copyTextSafe(activeSession.entry.powershell_command)
-                        showToast(ok ? '已复制进入命令（不会触发已读）' : '复制失败')
-                      }}
+                      disabled={!nextUnreadSession}
+                      onClick={() => nextUnreadSession && switchToSession(nextUnreadSession.stable_key)}
                       className="ccr-txtbtn"
-                      title={activeSession.entry.powershell_command}
+                      title={nextUnreadSession ? `跳到下一未读：${nextUnreadSession.project_name}` : '暂无其他未读会话'}
                     >
-                      <Copy className="h-3.5 w-3.5 text-[#58e1c3]" />
-                      <span>复制进入命令</span>
+                      下一未读
                     </button>
-                  ) : (
-                    <span className="ccr-hide-sm text-[12px] text-[#6d7f8e]" title={activeSession.jump_reason}>
-                      未共享 · 请在新终端直接运行 claude/codex 后可从网页发送
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* 第 2 行：Git 分支、短 ID、上下文与用量 */}
-              <div className="ccr-mono mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px] text-[#9baab7]">
-                <span className="inline-flex min-w-0 items-center gap-1 truncate">
-                  <GitBranch className="h-3.5 w-3.5 shrink-0 text-[#7d8f9e]" />
-                  <span className="truncate">{activeSession.git_branch || '无分支'}</span>
-                </span>
-                <span title={`完整 Session ID: ${activeSession.session_id}`}>
-                  SID {activeSession.session_id.slice(0, 8)}
-                </span>
-                {activeSession.usage.context_tokens !== null && (
-                  <span>上下文 {fmtTokens(activeSession.usage.context_tokens)}</span>
+                    <button
+                      type="button"
+                      onClick={handleConfirmRead}
+                      className="ccr-txtbtn"
+                      title="按当前视野底边可见位置确认已读 (M)"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      <span className="ccr-hide-sm">确认已读</span>
+                    </button>
+                  </>
                 )}
-                <span className="ccr-hide-sm">
-                  {fmtTokens(activeSession.usage.total_tokens)} tokens
-                </span>
-                {streamDisconnected && (
-                  <span className="text-[12px] text-[#ffba64]">· 实时流重连中…</span>
+
+                {activeSession.is_online && activeSession.can_jump && activeSession.entry.remote_command && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const cmd = activeSession.entry.powershell_command || activeSession.entry.remote_command
+                      const ok = await copyTextSafe(cmd)
+                      showToast(ok ? `已复制终端接入命令: ${cmd}` : '复制失败')
+                    }}
+                    className="ccr-txtbtn"
+                    title={`在其他终端运行即可同步接入同一会话:\n${activeSession.entry.remote_command}`}
+                  >
+                    <Copy className="h-3.5 w-3.5 text-[#58e1c3]" />
+                    <span className="ccr-hide-sm">复制接入命令</span>
+                  </button>
                 )}
               </div>
             </header>
 
-            {/* 对话阅读流 */}
+            {viewMode === 'terminal' ? (
+              activeSession.is_online && activeSession.can_jump ? (
+                <LiveTerminal
+                  key={activeSession.stable_key}
+                  session={activeSession}
+                  onSwitchToReader={() => setViewMode('reader')}
+                />
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center bg-[#0b0f14] px-6 text-center">
+                  <div className="max-w-md rounded-lg border border-slate-800 bg-[#101620] p-6">
+                    <Terminal className="mx-auto h-8 w-8 text-slate-400" />
+                    <div className="mt-3 text-sm font-semibold text-slate-100">
+                      {activeSession.is_online
+                        ? '该 Claude 进程未通过共享模式启动'
+                        : '该 Claude 会话已退出'}
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                      {activeSession.is_online
+                        ? '此会话是在安装 ccdash shim 前打开的旧终端进程。只需打开一个新 Terminal 终端直接运行 claude，网页端即可呈现一模一样的实时同步终端。'
+                        : '进程已结束，你可以切换到“对话记录”完整浏览本会话的历史对话与输出。'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('reader')}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5" />
+                      查看对话记录
+                    </button>
+                  </div>
+                </div>
+              )
+            ) : (
+              <>
+                {/* 对话阅读流 */}
             <div
               ref={scrollRef}
               onScroll={handleScroll}
@@ -1298,23 +1326,11 @@ export const MessagesPage: React.FC<Props> = ({
                               data-assistant-article="true"
                               data-msg-id={msg.message_id}
                               data-msg-ordinal={msg.ordinal}
-                              className={`ccr-msg assistant ${
-                                activeSession.provider === 'codex'
-                                  ? 'is-codex'
-                                  : activeSession.provider === 'agy'
-                                  ? 'is-agy'
-                                  : ''
-                              }`}
+                              className="ccr-msg assistant"
                             >
                               <div className="ccr-author">
                                 <Sparkles className="h-4 w-4 shrink-0" />
-                                <span>
-                                  {activeSession.provider === 'claude'
-                                    ? 'Claude'
-                                    : activeSession.provider === 'codex'
-                                    ? 'Codex'
-                                    : 'Agy'}
-                                </span>
+                                <span>Claude</span>
                                 {msg.model && (
                                   <span className="text-[12px] font-normal text-[#778896]">
                                     {msg.model}
@@ -1356,12 +1372,7 @@ export const MessagesPage: React.FC<Props> = ({
 
                     {liveStatus === 'working' && (
                       <p className="mt-2 pl-6 text-[13.5px] text-[#83dc94]">
-                        {activeSession.provider === 'claude'
-                          ? 'Claude'
-                          : activeSession.provider === 'codex'
-                          ? 'Codex'
-                          : 'Agy'}{' '}
-                        正在工作中…
+                        Claude 正在工作中…
                       </p>
                     )}
                   </>
@@ -1444,8 +1455,8 @@ export const MessagesPage: React.FC<Props> = ({
                   aria-label="输入会话指令"
                   placeholder={
                     canSendNow
-                      ? `向 ${activeSession.project_name} (${activeSession.provider}) 原终端发送指令… Enter 发送，Shift+Enter 换行`
-                      : `给 ${activeSession.project_name} 起草本地指令（当前不可直接发送，可复制后在原终端粘贴）…`
+                      ? `向 ${activeSession.project_name} (Claude) 原终端发送指令… Enter 发送，Shift+Enter 换行`
+                      : `给 ${activeSession.project_name} 起草本地指令（当前不可直接发送，可切换到“原生终端”直接交互）…`
                   }
                 />
                 {draft && (
@@ -1529,6 +1540,8 @@ export const MessagesPage: React.FC<Props> = ({
                 )}
               </div>
             </div>
+              </>
+            )}
           </>
         ) : (
           <div className="flex flex-1 items-center justify-center text-[14px] text-[#8495a5]">

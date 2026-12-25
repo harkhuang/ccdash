@@ -1,6 +1,6 @@
-import React, { useState } from 'react'
-import { Check, Terminal } from 'lucide-react'
-import type { Provider, RuntimeStatus, Session } from '../types'
+import React from 'react'
+import { MessageSquareText, Terminal } from 'lucide-react'
+import type { RuntimeStatus, Session } from '../types'
 
 const STATUS_CFG: Record<RuntimeStatus, { label: string; cls: string; dot: string }> = {
   working: {
@@ -51,7 +51,11 @@ export const StatusBadge: React.FC<{ status: RuntimeStatus; reason?: string; onC
 
 export const UnreadBadge: React.FC<{ unread: boolean; onClick?: () => void }> = ({ unread, onClick }) => {
   if (!unread) {
-    return <span className="inline-flex items-center rounded border border-slate-800 bg-slate-900/60 px-2 py-0.5 text-[11px] text-slate-500">已读</span>
+    return (
+      <span className="inline-flex items-center rounded border border-slate-800 bg-slate-900/60 px-2 py-0.5 text-[11px] text-slate-500">
+        已读
+      </span>
+    )
   }
   return (
     <button
@@ -65,51 +69,24 @@ export const UnreadBadge: React.FC<{ unread: boolean; onClick?: () => void }> = 
   )
 }
 
-const PROVIDER_STYLE: Record<Provider, { label: string; cls: string }> = {
-  claude: { label: 'Claude', cls: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300' },
-  codex: { label: 'Codex', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
-  agy: { label: 'Agy', cls: 'border-violet-500/35 bg-violet-500/15 text-violet-300' },
-}
-
-export const ProviderBadge: React.FC<{ provider: Provider }> = ({ provider }) => {
-  const cfg = PROVIDER_STYLE[provider] ?? PROVIDER_STYLE.agy
-  return (
-    <span
-      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${cfg.cls}`}
-    >
-      {cfg.label}
-    </span>
-  )
-}
-
 export const ActionCapabilityButton: React.FC<{
   session: Session
   onOpenMessages?: () => void
   compact?: boolean
 }> = ({ session, onOpenMessages, compact = false }) => {
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.stopPropagation()
-    try {
-      await navigator.clipboard.writeText(session.entry.powershell_command)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch {
-      window.prompt('复制进入命令:', session.entry.powershell_command)
-    }
-  }
-
-  if (session.can_jump) {
+  if (session.is_online && session.can_jump) {
     return (
       <button
         type="button"
-        onClick={handleCopy}
-        title={`点击复制进入命令:\n${session.entry.powershell_command}`}
+        onClick={(e) => {
+          e.stopPropagation()
+          onOpenMessages?.()
+        }}
+        title="点击打开与本地 Terminal 完全同步的原生 Claude 终端"
         className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
       >
-        {copied ? <Check className="h-3 w-3" /> : <Terminal className="h-3 w-3" />}
-        {copied ? '已复制命令' : compact ? '已共享' : '已共享 · 复制进入命令'}
+        <Terminal className="h-3 w-3" />
+        {compact ? '同步终端' : '打开同步终端'}
       </button>
     )
   }
@@ -124,7 +101,8 @@ export const ActionCapabilityButton: React.FC<{
       title={session.jump_reason}
       className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-xs text-slate-300 transition hover:bg-slate-700"
     >
-      未共享
+      <MessageSquareText className="h-3 w-3 text-slate-400" />
+      {session.is_online ? '未共享·只读' : '历史记录'}
     </button>
   )
 }

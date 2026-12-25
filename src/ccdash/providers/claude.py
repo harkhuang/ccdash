@@ -58,10 +58,11 @@ def _is_claude_process(proc: ProcInfo) -> bool:
     exe = os.path.basename(proc.argv[0]).lower()
     if exe in ("claude", "claude.exe"):
         return True
-    # 兼容 node 启动 claude-code CLI
-    if exe in ("node", "bun", "nodejs") and len(proc.argv) > 1:
+    # 兼容 node / bun / shell 包装脚本启动 claude CLI
+    if exe in ("node", "bun", "nodejs", "sh", "bash", "python", "python3") and len(proc.argv) > 1:
         arg1 = proc.argv[1].lower()
-        if "claude-code" in arg1 or arg1.endswith("/claude") or arg1.endswith("/claude.exe"):
+        b1 = os.path.basename(arg1)
+        if b1 in ("claude", "claude.exe") or ("claude-code" in arg1 and exe in ("node", "bun", "nodejs")):
             return True
     return False
 

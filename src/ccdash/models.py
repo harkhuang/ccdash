@@ -15,8 +15,6 @@ from typing import Any, Optional
 
 class Provider(str, Enum):
     CLAUDE = "claude"
-    CODEX = "codex"
-    AGY = "agy"
 
 
 class RuntimeStatus(str, Enum):
@@ -284,8 +282,6 @@ class Project:
     total_sessions: int = 0
     online_sessions: int = 0
     claude_sessions: int = 0
-    codex_sessions: int = 0
-    agy_sessions: int = 0
     working_count: int = 0
     waiting_count: int = 0
     unread_count: int = 0
@@ -295,23 +291,6 @@ class Project:
     token_share_pct: float = 0.0
     last_activity_ms: int = 0
     session_keys: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class JumpResult:
-    ok: bool
-    provider: str
-    session_id: str
-    source_client: str
-    target_session: Optional[str] = None
-    target_pane: Optional[str] = None
-    actual_session: Optional[str] = None
-    actual_pane: Optional[str] = None
-    reason: str = ""
-    marked_read_msg_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

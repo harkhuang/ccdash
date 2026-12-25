@@ -52,12 +52,10 @@ INTERACTIVE_PATTERNS = [
     re.compile(r"^\s*[❯›>]\s*1\.\s+\S", re.M),
 ]
 
-CODEX_AUTOCOMPLETE_RE = re.compile(r"Press enter to insert or esc to close", re.I)
-
 MAX_SEND_CHARS = 8000
 OFFICIAL_API_NOTE = (
-    "Claude Code 2.1.119、Codex CLI 0.142.2 与 Antigravity CLI (agy) 均无向已运行交互式实例投递消息的官方 IPC 接口，"
-    "已采用专用 tmux 完整身份核验 + 屏幕状态检测 + Bracketed Paste 安全投递方案。"
+    "Claude Code 无向已运行交互式实例投递消息的官方外部 IPC 接口，"
+    "已采用专用 tmux 完整身份核验 + 屏幕状态检测 + Bracketed Paste 安全投递方案（原生终端视图则通过实时 PTY 同步）。"
 )
 
 
@@ -232,117 +230,7 @@ def analyze_pane_screen(
             "原终端存在未提交的输入草稿，为避免内容混杂已禁止自动发送",
         )
 
-    if provider == Provider.CODEX.value:
-        # 实测 Codex CLI v0.142.2：空闲提示符为 `› ` + `\x1b[2m<placeholder>\x1b[0m` 且 cursor_x <= 2
-        prompt_idx = None
-        for idx in range(non_empty_idx[-1], tail_start - 1, -1):
-            ln = plain_lines[idx]
-            if re.match(r"^\s*›(?:\s|\xa0|$)", ln):
-                prompt_idx = idx
-                break
-
-        if prompt_idx is None:
-            return (
-                False,
-                False,
-                False,
-                "prompt_not_detected",
-                "未在 Codex 终端识别到空闲输入提示符 (›)，当前不可确认安全输入",
-            )
-
-        raw_ansi_line = ansi_lines[prompt_idx] if prompt_idx < len(ansi_lines) else ""
-        plain_prompt = plain_lines[prompt_idx]
-        after_prompt = re.sub(r"^\s*›[\s\xa0]?", "", plain_prompt)
-        if not after_prompt.strip():
-            return True, False, False, "ready", "已核验：Codex 原终端空闲且输入框为空，可安全发送"
-
-        # 检查是否纯 dim placeholder 且光标位于起始位 (cursor_x <= 2)
-        m_pos = raw_ansi_line.find("›")
-        after_ansi = raw_ansi_line[m_pos + 1 :] if m_pos >= 0 else raw_ansi_line
-        first_dim = DIM_ANSI_RE.search(after_ansi)
-        if first_dim and cursor_x <= 2:
-            typed_prefix = strip_ansi(after_ansi[: first_dim.start()]).replace("\xa0", "").strip()
-            if not typed_prefix:
-                # 同时确认提示符下一行不是多行草稿（Codex 状态行通常含 `·` 或 `/` 或缩进模型名）
-                next_idx = prompt_idx + 1
-                if next_idx < len(plain_lines):
-                    nxt = plain_lines[next_idx].strip()
-                    if nxt and "·" not in nxt and "context" not in nxt.lower() and not nxt.startswith("?"):
-                        # 如果下一行看起来是常规续行文本而非状态栏，保守拒绝
-                        if not re.search(r"(?:gpt-|o[134]|default|sandbox|approval|/\S)", nxt, re.I):
-                            return (
-                                False,
-                                True,
-                                False,
-                                "uncommitted_draft",
-                                "原 Codex 终端存在疑似多行草稿，已保守禁止自动发送",
-                            )
-                return True, False, False, "ready", "已核验：Codex 原终端空闲且无未提交草稿，可安全发送"
-
-        return (
-            False,
-            True,
-            False,
-            "uncommitted_draft",
-            "原 Codex 终端存在未提交的输入草稿，为避免内容混杂已禁止自动发送",
-        )
-
-    if provider == Provider.AGY.value:
-        # 实测 Antigravity CLI 1.6.2：输入框位于底部两条 ──── 横线之间，提示符为 `>`（\x1b[94m>\x1b[39m）
-        prompt_idx = None
-        for idx in range(non_empty_idx[-1], tail_start - 1, -1):
-            ln = plain_lines[idx]
-            if re.match(r"^\s*>(?:\s|\xa0|$)", ln):
-                prompt_idx = idx
-                break
-
-        if prompt_idx is None:
-            return (
-                False,
-                False,
-                False,
-                "prompt_not_detected",
-                "未在 Agy 终端识别到空闲输入提示符 (>)，当前不可确认安全输入",
-            )
-
-        # 检查提示符下方至下一条分隔横线之间是否有多行续行草稿
-        for next_idx in range(prompt_idx + 1, min(len(plain_lines), prompt_idx + 6)):
-            nln = plain_lines[next_idx]
-            if HLINE_RE.match(nln):
-                break
-            if nln.strip() and not nln.strip().startswith("●"):
-                return (
-                    False,
-                    True,
-                    False,
-                    "uncommitted_draft",
-                    "原 Agy 终端输入框中存在多行未提交草稿，已禁止自动发送",
-                )
-
-        raw_ansi_line = ansi_lines[prompt_idx] if prompt_idx < len(ansi_lines) else ""
-        plain_prompt = plain_lines[prompt_idx]
-        after_prompt = re.sub(r"^\s*>[\s\xa0]?", "", plain_prompt)
-        if not after_prompt.strip():
-            return True, False, False, "ready", "已核验：Agy 原终端空闲且输入框为空，可安全发送"
-
-        # 兼容可能渲染的 dim placeholder（cursor_x <= 2 且 `>` 后到 dim 前无非空键入字符）
-        m_pos = raw_ansi_line.find(">")
-        after_ansi = raw_ansi_line[m_pos + 1 :] if m_pos >= 0 else raw_ansi_line
-        first_dim = DIM_ANSI_RE.search(after_ansi)
-        if first_dim and cursor_x <= 2:
-            typed_prefix = strip_ansi(after_ansi[: first_dim.start()]).replace("\xa0", "").strip()
-            if not typed_prefix:
-                return True, False, False, "ready", "已核验：Agy 原终端空闲且无未提交草稿，可安全发送"
-
-        return (
-            False,
-            True,
-            False,
-            "uncommitted_draft",
-            "原 Agy 终端存在未提交的输入草稿，为避免内容混杂已禁止自动发送",
-        )
-
-    return False, False, False, "unsupported_provider", f"不支持的 Provider: {provider}"
+    return False, False, False, "unsupported_provider", f"仅支持 Claude Code，不支持的 Provider: {provider}"
 
 
 class SessionSender:
@@ -652,13 +540,8 @@ class SessionSender:
                 )
                 return {"ok": False, "code": "tmux_paste_failed", "detail": failed["status_detail"], "dispatch": failed}, 500
 
-            # 粘贴后短暂停顿，让 TUI 完成 paste 缓冲解析；若为 Codex 且文本含 $ 触发了技能补全浮层，先发 Esc 关闭浮层
+            # 粘贴后短暂停顿，让 Claude TUI 完成 paste 缓冲解析
             time.sleep(0.12)
-            if provider == Provider.CODEX.value and "$" in raw_text:
-                post_screen = self.service.tmux.capture_pane(pane_id, include_ansi=False, lines=20) or ""
-                if CODEX_AUTOCOMPLETE_RE.search(post_screen):
-                    self.service.tmux.send_key_to_pane(pane_id, "Escape")
-                    time.sleep(0.08)
 
             # 再次核验进程在按 Enter 前仍存活
             if self.service.verify_live_process(target.runtime.pid, target.runtime.proc_start) is None:

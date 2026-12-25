@@ -46,7 +46,7 @@ class TmuxController:
 
     def _base_cmd(self) -> list[str]:
         tmux_bin = shutil.which("tmux") or "tmux"
-        return [tmux_bin, "-L", self.socket, "-f", "/dev/null"]
+        return [tmux_bin, "-u", "-L", self.socket, "-f", "/dev/null"]
 
     def run(self, args: list[str], *, check: bool = False, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
         cmd = self._base_cmd() + args
@@ -147,6 +147,8 @@ class TmuxController:
         for opt in (
             ["set-option", "-g", "status", "off"],
             ["set-option", "-g", "mouse", "on"],
+            ["set-option", "-g", "window-size", "latest"],
+            ["set-window-option", "-g", "aggressive-resize", "on"],
             ["set-option", "-g", "escape-time", "10"],
             ["set-option", "-g", "focus-events", "on"],
             ["set-option", "-g", "allow-passthrough", "on"],

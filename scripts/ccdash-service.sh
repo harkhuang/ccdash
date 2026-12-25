@@ -27,7 +27,7 @@ start_svc() {
     echo "[CCDash Web] 已在运行 (PID $(cat "$PID_FILE"), http://$HOST:$PORT)"
     return 0
   fi
-  nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
+  setsid nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
   echo $! > "$PID_FILE"
   for _ in $(seq 1 25); do
     if curl -fsS "http://$HOST:$PORT/api/health" >/dev/null 2>&1; then

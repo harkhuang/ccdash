@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,7 +31,8 @@ from pydantic import BaseModel
 from .. import __version__
 from ..config import CCDashConfig
 from ..core.service import CCDashService
-from ..models import Session
+from ..models import Provider, Session
+from .pty_bridge import bridge_tmux_pty
 
 
 class MarkReadRequest(BaseModel):
@@ -46,15 +47,20 @@ class SendMessageRequest(BaseModel):
     client_request_id: str
 
 
-def _is_loopback_origin(url_value: str) -> bool:
+def _is_trusted_origin(url_value: str, request_host: str = "") -> bool:
     try:
         parsed = urlparse(url_value)
     except Exception:
         return False
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme not in ("http", "https", "ws", "wss"):
         return False
     host = (parsed.hostname or "").lower()
-    return host in ("127.0.0.1", "localhost", "::1")
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    req_host = (request_host or "").strip().lower()
+    if req_host and parsed.netloc.lower() == req_host:
+        return True
+    return False
 
 
 def _verify_write_security(request: Request, expected_token: str, *, require_token: bool = True) -> None:
@@ -63,12 +69,13 @@ def _verify_write_security(request: Request, expected_token: str, *, require_tok
     if sec_fetch_site == "cross-site":
         raise HTTPException(status_code=403, detail="拒绝跨站写请求 (Sec-Fetch-Site: cross-site)")
 
+    req_host = request.headers.get("host") or ""
     origin = (request.headers.get("origin") or "").strip()
-    if origin and not _is_loopback_origin(origin):
+    if origin and not _is_trusted_origin(origin, req_host):
         raise HTTPException(status_code=403, detail=f"非法请求来源 Origin: {origin}")
 
     referer = (request.headers.get("referer") or "").strip()
-    if referer and not _is_loopback_origin(referer):
+    if referer and not _is_trusted_origin(referer, req_host):
         raise HTTPException(status_code=403, detail=f"非法请求来源 Referer: {referer}")
 
     if require_token:
@@ -303,6 +310,77 @@ def create_app(
             source=req.source or "web:manual",
         )
         return {"ok": True, "read_state": rs.to_dict() if rs else None}
+
+    @app.websocket("/api/sessions/{provider}/{session_id}/pty")
+    async def session_pty_ws(
+        websocket: WebSocket,
+        provider: str,
+        session_id: str,
+        cols: int = Query(default=120),
+        rows: int = Query(default=36),
+        token: str = Query(default=""),
+    ) -> None:
+        """原生 Claude 终端双向同步 WebSocket：直接 attach 到同一共享 tmux 会话。"""
+        req_host = websocket.headers.get("host") or ""
+        origin = (websocket.headers.get("origin") or "").strip()
+        if origin and not _is_trusted_origin(origin, req_host):
+            await websocket.close(code=4403)
+            return
+
+        provided_tok = (token or websocket.headers.get("x-ccdash-token") or "").strip()
+        if not provided_tok or not hmac.compare_digest(provided_tok, api_write_token):
+            await websocket.close(code=4401)
+            return
+
+        if provider != Provider.CLAUDE.value:
+            await websocket.close(code=4400)
+            return
+
+        def _locate_live_tmux_session() -> tuple[Optional[str], str]:
+            svc.refresh(full_history=False)
+            s = svc.get_session(provider, session_id)
+            if s is None:
+                svc.refresh(full_history=True)
+                s = svc.get_session(provider, session_id)
+            if s is None:
+                return None, "未找到该 Claude 会话"
+            if not s.is_online or s.runtime is None:
+                return None, "该 Claude 会话已退出（历史会话请查看对话记录）"
+            if not s.can_jump or not s.terminal.tmux_session:
+                return None, s.jump_reason or "该会话未在 ccdash 共享 tmux 中运行，请在终端重新运行 claude"
+            live_proc = svc.verify_live_process(s.runtime.pid, s.runtime.proc_start)
+            if live_proc is None:
+                return None, "目标 Claude 进程已退出"
+            exists, _ = svc.tmux.has_session(s.terminal.tmux_session)
+            if not exists:
+                return None, f"共享 tmux 会话 {s.terminal.tmux_session} 已结束"
+            if s.latest_completed_msg_id or s.latest_completed_msg_ts_ms > 0:
+                svc.read_state_mgr.mark_read_up_to(
+                    provider,
+                    session_id,
+                    message_id=s.latest_completed_msg_id,
+                    timestamp_ms=s.latest_completed_msg_ts_ms,
+                    ordinal=s.latest_completed_msg_ordinal,
+                    source="web:pty",
+                )
+            return s.terminal.tmux_session, ""
+
+        tmux_sess, err_reason = await asyncio.to_thread(_locate_live_tmux_session)
+        await websocket.accept()
+        if not tmux_sess:
+            await websocket.send_text(
+                json.dumps({"type": "error", "message": err_reason}, ensure_ascii=False)
+            )
+            await websocket.close(code=4404)
+            return
+
+        await bridge_tmux_pty(
+            websocket,
+            svc.tmux,
+            tmux_sess,
+            initial_cols=cols,
+            initial_rows=rows,
+        )
 
     @app.get("/api/analytics")
     def get_analytics(

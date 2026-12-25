@@ -24,3 +24,11 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
 }
+
+.live-xterm-mount .xterm {
+  height: 100%;
+  width: 100%;
+}
+.live-xterm-mount .xterm-viewport {
+  overflow-y: auto;
+}
