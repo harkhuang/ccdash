@@ -8,6 +8,7 @@ import { TrendChart } from './TrendChart'
 interface Props {
   data: BootstrapPayload
   onOpenMessages: (s: Session) => void
+  onOpenTerminal: (s: Session) => void
   onSelectProject: (projectKey: string) => void
   onInspectSession: (s: Session) => void
 }
@@ -15,6 +16,7 @@ interface Props {
 export const OverviewPage: React.FC<Props> = ({
   data,
   onOpenMessages,
+  onOpenTerminal,
   onSelectProject,
   onInspectSession,
 }) => {
@@ -30,7 +32,13 @@ export const OverviewPage: React.FC<Props> = ({
   const kpis = [
     { label: '今日 Token 消耗', value: fmtTokens(ov.today_tokens), sub: `近5分钟 ${fmtTokens(ov.recent_5m_tokens)}`, tone: 'text-cyan-300', icon: Zap },
     { label: '今日请求次数', value: String(ov.today_requests), sub: `计费会话 ${ov.today_billed_sessions}`, tone: 'text-slate-100', icon: Activity },
-    { label: '活跃 AI 实例', value: `${ov.online_sessions}`, sub: `Claude ${ov.claude_sessions} · Codex ${ov.codex_sessions}`, tone: 'text-indigo-300', icon: Cpu },
+    {
+      label: '活跃终端实例',
+      value: `${ov.online_sessions}`,
+      sub: `Claude ${ov.claude_sessions} · Codex ${ov.codex_sessions}${ov.shell_sessions ? ` · Shell ${ov.shell_sessions}` : ''}`,
+      tone: 'text-indigo-300',
+      icon: Cpu,
+    },
     { label: '正在工作', value: String(ov.working_count), sub: '执行中', tone: 'text-emerald-400', icon: Layers },
     { label: '等待介入', value: String(ov.waiting_count), sub: '需审批/输入', tone: 'text-amber-300', icon: AlertTriangle },
     { label: '未读回复', value: String(ov.unread_count), sub: '点击立即阅读', tone: 'text-orange-400', icon: Bell },
@@ -129,7 +137,7 @@ export const OverviewPage: React.FC<Props> = ({
             )}
           </div>
           <span className="text-[11px] text-slate-500">
-            单击状态查看诊断 · 单击正文/未读阅读消息 · [进入] 一键复制原终端命令
+            单击状态查看诊断 · 单击正文/未读阅读消息 · [进入] 直接打开双向实时共享终端
           </span>
         </div>
 
@@ -164,7 +172,12 @@ export const OverviewPage: React.FC<Props> = ({
                     {s.git_branch && <div className="truncate font-mono text-[10px] text-slate-500">{s.git_branch}</div>}
                   </td>
                   <td className="whitespace-nowrap px-2 py-2">
-                    <ActionCapabilityButton session={s} onOpenMessages={() => onOpenMessages(s)} compact />
+                    <ActionCapabilityButton
+                      session={s}
+                      onOpenTerminal={onOpenTerminal}
+                      onOpenMessages={() => onOpenMessages(s)}
+                      compact
+                    />
                   </td>
                   <td
                     onClick={() => onOpenMessages(s)}

@@ -9,6 +9,7 @@ interface Props {
   sessions: Session[]
   initialProjectKey: string | null
   onOpenMessages: (s: Session) => void
+  onOpenTerminal: (s: Session) => void
   onInspectSession: (s: Session) => void
 }
 
@@ -17,6 +18,7 @@ export const ProjectsPage: React.FC<Props> = ({
   sessions,
   initialProjectKey,
   onOpenMessages,
+  onOpenTerminal,
   onInspectSession,
 }) => {
   const [selectedKey, setSelectedKey] = useState<string>(initialProjectKey || projects[0]?.project_key || '')
@@ -155,7 +157,12 @@ export const ProjectsPage: React.FC<Props> = ({
                       <StatusBadge status={s.status} reason={s.status_reason} onClick={() => onInspectSession(s)} />
                       <UnreadBadge unread={s.is_unread} onClick={() => onOpenMessages(s)} />
                       <ProviderBadge provider={s.provider} />
-                      <ActionCapabilityButton session={s} onOpenMessages={() => onOpenMessages(s)} compact />
+                      <ActionCapabilityButton
+                        session={s}
+                        onOpenTerminal={onOpenTerminal}
+                        onOpenMessages={() => onOpenMessages(s)}
+                        compact
+                      />
                       <button
                         type="button"
                         onClick={() => onOpenMessages(s)}

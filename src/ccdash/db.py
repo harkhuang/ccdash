@@ -62,6 +62,79 @@ CREATE TABLE IF NOT EXISTS token_events (
 CREATE INDEX IF NOT EXISTS idx_token_events_ts ON token_events(timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_token_events_project ON token_events(project_key, timestamp_ms);
 
+CREATE TABLE IF NOT EXISTS orch_graphs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft',
+    cwd TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orch_tasks (
+    graph_id TEXT NOT NULL,
+    task_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'claude',
+    cwd TEXT NOT NULL DEFAULT '',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 1,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    approval_required INTEGER NOT NULL DEFAULT 0,
+    approved INTEGER NOT NULL DEFAULT 0,
+    timeout_s INTEGER NOT NULL DEFAULT 0,
+    order_index INTEGER NOT NULL DEFAULT 0,
+    tmux_session TEXT,
+    tmux_pane TEXT,
+    tmux_socket TEXT,
+    assigned_session_id TEXT,
+    assigned_provider TEXT,
+    dispatch_started_at_ms INTEGER,
+    prompt_injected INTEGER NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    started_at_ms INTEGER,
+    completed_at_ms INTEGER,
+    PRIMARY KEY (graph_id, task_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_orch_tasks_graph_status ON orch_tasks(graph_id, status);
+
+CREATE TABLE IF NOT EXISTS orch_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    graph_id TEXT NOT NULL,
+    task_key TEXT NOT NULL DEFAULT '',
+    timestamp_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_orch_events_graph_ts ON orch_events(graph_id, timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS orch_bot_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL DEFAULT 'default',
+    user_text TEXT NOT NULL,
+    bot_reply TEXT NOT NULL DEFAULT '',
+    proposed_actions_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'answered',
+    graph_id TEXT,
+    provider TEXT,
+    created_at_ms INTEGER NOT NULL,
+    decided_at_ms INTEGER,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    error_text TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_orch_bot_messages_session ON orch_bot_messages(session_id, id);
+
 CREATE TABLE IF NOT EXISTS session_cache (
     provider TEXT NOT NULL,
     session_id TEXT NOT NULL,

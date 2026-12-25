@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, CheckCheck, ChevronDown, ChevronRight, Search, Wrench } from 'lucide-react'
-import { fetchMessages, fmtClock, fmtRelativeTime, markSessionRead } from '../api'
+import { ArrowDown, CheckCheck, ChevronDown, ChevronRight, Search, Terminal, Wrench } from 'lucide-react'
+import { fetchMessages, fmtClock, fmtRelativeTime, markSessionRead, takeoverSession } from '../api'
 import type { MessageItem, Project, RuntimeStatus, Session } from '../types'
 import { MarkdownView } from './MarkdownView'
 import { CopyCommandBar, ProviderBadge, StatusBadge, UnreadBadge } from './StatusBadge'
@@ -10,6 +10,8 @@ interface Props {
   sessions: Session[]
   selectedSessionKey: string | null
   onSelectSession: (key: string) => void
+  onOpenTerminal: (s: Session) => void
+  onOpenTmuxSession: (tmuxSession: string, title?: string, provider?: 'claude' | 'codex' | 'shell', cwd?: string) => void
   onReadUpdated: () => void
 }
 
@@ -46,6 +48,8 @@ export const MessagesPage: React.FC<Props> = ({
   sessions,
   selectedSessionKey,
   onSelectSession,
+  onOpenTerminal,
+  onOpenTmuxSession,
   onReadUpdated,
 }) => {
   const [projectFilter, setProjectFilter] = useState<string>('ALL')
@@ -56,6 +60,7 @@ export const MessagesPage: React.FC<Props> = ({
   const [liveStatus, setLiveStatus] = useState<RuntimeStatus>('closed')
   const [loading, setLoading] = useState(false)
   const [hasNewBelow, setHasNewBelow] = useState(false)
+  const [takeoverBusy, setTakeoverBusy] = useState(false)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const isAtBottomRef = useRef<boolean>(true)
@@ -162,6 +167,32 @@ export const MessagesPage: React.FC<Props> = ({
     el.scrollTop = el.scrollHeight
     isAtBottomRef.current = true
     setHasNewBelow(false)
+  }
+
+  const handleTakeover = async () => {
+    if (!activeSession || takeoverBusy) return
+    const s = activeSession
+    if (s.status === 'working') {
+      if (!window.confirm(`原进程 PID=${s.runtime?.pid ?? '?'} 当前正在工作，接管可能丢失本轮未落盘输出。继续？`)) return
+      if (!window.confirm(`【强确认】将终止外部进程并在托管终端原生 resume。确认执行？`)) return
+    } else {
+      if (!window.confirm(`确认接管 ${s.provider}:${s.session_id.slice(0, 12)}？将终止外部进程 PID=${s.runtime?.pid ?? '?'} 后托管 resume。`)) return
+    }
+    setTakeoverBusy(true)
+    try {
+      const res = await takeoverSession(s.provider, s.session_id, s.status === 'working')
+      if (res.ok && res.tmux_session) {
+        onReadUpdated()
+        onOpenTmuxSession(res.tmux_session, `${s.project_name} (${res.tmux_session})`, s.provider, s.cwd)
+      } else {
+        window.alert(res.ok ? `接管成功：原 PID=${res.killed_pid} → ${res.tmux_session}` : `接管失败：${res.reason}`)
+        onReadUpdated()
+      }
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : '接管请求失败')
+    } finally {
+      setTakeoverBusy(false)
+    }
   }
 
   const handleConfirmRead = async () => {
@@ -284,6 +315,25 @@ export const MessagesPage: React.FC<Props> = ({
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-[11px] text-slate-500">{activeSession.session_id.slice(0, 12)}</span>
+                  {activeSession.can_jump && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenTerminal(activeSession)}
+                      className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2.5 py-1 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                    >
+                      <Terminal className="h-3.5 w-3.5" /> 进入共享终端
+                    </button>
+                  )}
+                  {activeSession.can_takeover && (
+                    <button
+                      type="button"
+                      disabled={takeoverBusy}
+                      onClick={handleTakeover}
+                      className="inline-flex items-center gap-1 rounded border border-amber-500/60 bg-amber-500/20 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/30 disabled:opacity-50"
+                    >
+                      {takeoverBusy ? '接管中...' : '接管并进入终端'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleConfirmRead}

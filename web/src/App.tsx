@@ -3,23 +3,36 @@ import {
   Activity,
   BarChart3,
   FolderGit2,
+  GitBranch,
   Inbox,
+  KeyRound,
   LayoutDashboard,
   ListTree,
   MessageSquareText,
   RefreshCw,
+  SquareTerminal,
   Stethoscope,
+  Terminal,
   X,
 } from 'lucide-react'
-import { fetchBootstrap, fmtTokens } from './api'
-import type { BootstrapPayload, NavPage, Session } from './types'
+import {
+  UnauthorizedError,
+  fetchAuthStatus,
+  fetchBootstrap,
+  fmtTokens,
+  loginAuth,
+  takeoverSession,
+} from './api'
+import type { BootstrapPayload, NavPage, Provider, Session } from './types'
 import { DiagnosticsPage } from './components/DiagnosticsPage'
 import { InboxPage } from './components/InboxPage'
 import { MessagesPage } from './components/MessagesPage'
+import { OrchestrationPage } from './components/OrchestrationPage'
 import { OverviewPage } from './components/OverviewPage'
 import { ProjectsPage } from './components/ProjectsPage'
 import { SessionsPage } from './components/SessionsPage'
 import { CopyCommandBar, ProviderBadge, StatusBadge } from './components/StatusBadge'
+import { OpenTerminalTab, TerminalWorkspace } from './components/TerminalWorkspace'
 import { UsagePage } from './components/UsagePage'
 
 export default function App() {
@@ -30,19 +43,55 @@ export default function App() {
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
   const [inspectSession, setInspectSession] = useState<Session | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
+  const [takeoverMsg, setTakeoverMsg] = useState<string | null>(null)
+  const [takeoverBusy, setTakeoverBusy] = useState(false)
+
+  // 访问鉴权状态（当后端设置了 CCDASH_WEB_TOKEN 时激活）
+  const [authRequired, setAuthRequired] = useState(false)
+  const [authenticated, setAuthenticated] = useState(true)
+  const [tokenInput, setTokenInput] = useState('')
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState<string | null>(null)
+
+  // 全局持久共享终端多标签与底部常驻抽屉状态（跨页面切换保持 WebSocket 不断流）
+  const [openTerminalTabs, setOpenTerminalTabs] = useState<OpenTerminalTab[]>([])
+  const [activeTerminalSession, setActiveTerminalSession] = useState<string | null>(null)
+  const [splitTerminalSession, setSplitTerminalSession] = useState<string | null>(null)
+  const [drawerVisible, setDrawerVisible] = useState<boolean>(false)
+  const [drawerExpanded, setDrawerExpanded] = useState<boolean>(true)
 
   const loadBootstrap = useCallback(async () => {
     try {
       const payload = await fetchBootstrap()
       setData(payload)
       setError(null)
+      setAuthenticated(true)
     } catch (e) {
+      if (e instanceof UnauthorizedError) {
+        setAuthRequired(true)
+        setAuthenticated(false)
+        return
+      }
       setError(e instanceof Error ? e.message : '加载失败')
     }
   }, [])
 
   useEffect(() => {
-    loadBootstrap()
+    fetchAuthStatus()
+      .then((st) => {
+        setAuthRequired(st.auth_required)
+        setAuthenticated(st.authenticated)
+        if (st.authenticated) {
+          loadBootstrap()
+        }
+      })
+      .catch(() => {
+        loadBootstrap()
+      })
+  }, [loadBootstrap])
+
+  useEffect(() => {
+    if (!authenticated) return
     const es = new EventSource('/api/stream')
     es.onopen = () => setSseConnected(true)
     es.onerror = () => setSseConnected(false)
@@ -69,7 +118,120 @@ export default function App() {
       }
     }
     return () => es.close()
-  }, [loadBootstrap])
+  }, [authenticated, loadBootstrap])
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!tokenInput.trim() || authBusy) return
+    setAuthBusy(true)
+    setAuthError(null)
+    try {
+      await loginAuth(tokenInput.trim())
+      setAuthenticated(true)
+      setTokenInput('')
+      await loadBootstrap()
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '验证失败')
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  const openTerminalTab = useCallback(
+    (tab: OpenTerminalTab) => {
+      setOpenTerminalTabs((prev) => {
+        const exists = prev.some((t) => t.tmuxSession === tab.tmuxSession)
+        if (exists) {
+          return prev.map((t) => (t.tmuxSession === tab.tmuxSession ? { ...t, ...tab } : t))
+        }
+        return [...prev, tab]
+      })
+      setActiveTerminalSession(tab.tmuxSession)
+      if (page !== 'terminals') {
+        setDrawerVisible(true)
+        setDrawerExpanded(true)
+      }
+    },
+    [page]
+  )
+
+  const openSessionTerminal = useCallback(
+    (s: Session) => {
+      const tsess = s.terminal?.tmux_session || s.entry?.tmux_session
+      if (!tsess) return
+      openTerminalTab({
+        tmuxSession: tsess,
+        title: `${s.project_name} (${tsess})`,
+        provider: s.provider,
+        cwd: s.cwd,
+        sshAttachCommand: s.entry?.powershell_command,
+        localAttachCommand: s.entry?.remote_command,
+      })
+    },
+    [openTerminalTab]
+  )
+
+  const openTmuxSessionDirect = useCallback(
+    (tmuxSession: string, title?: string, provider: Provider = 'shell', cwd?: string) => {
+      openTerminalTab({
+        tmuxSession,
+        title: title || tmuxSession,
+        provider,
+        cwd,
+      })
+    },
+    [openTerminalTab]
+  )
+
+  const detachTerminalTab = useCallback((tmuxSession: string) => {
+    setOpenTerminalTabs((prev) => {
+      const next = prev.filter((t) => t.tmuxSession !== tmuxSession)
+      setActiveTerminalSession((cur) => (cur === tmuxSession ? next[next.length - 1]?.tmuxSession || null : cur))
+      setSplitTerminalSession((cur) => (cur === tmuxSession ? null : cur))
+      if (next.length === 0) {
+        setDrawerVisible(false)
+      }
+      return next
+    })
+  }, [])
+
+  const handleTakeover = async (s: Session) => {
+    if (takeoverBusy) return
+    if (s.status === 'working') {
+      const ok1 = window.confirm(
+        `原进程 PID=${s.runtime?.pid ?? '?'} 当前正在工作，接管可能丢失本轮尚未落盘的输出。\n继续进入二次强确认？`
+      )
+      if (!ok1) return
+      const ok2 = window.confirm(
+        `【强确认】即将终止外部进程并在托管终端 resume。\n顺序：身份核验 → SIGTERM → 等待→SIGKILL → 复核死亡 → resume；任一步失败中止。\n确认执行？`
+      )
+      if (!ok2) return
+    } else {
+      const ok = window.confirm(
+        `确认接管 ${s.provider}:${s.session_id.slice(0, 12)}？\n将终止外部进程 PID=${s.runtime?.pid ?? '?'}，再在托管终端原生 resume 并直接打开网页终端。`
+      )
+      if (!ok) return
+    }
+    setTakeoverBusy(true)
+    setTakeoverMsg(null)
+    try {
+      const res = await takeoverSession(s.provider, s.session_id, s.status === 'working')
+      if (res.ok) {
+        setTakeoverMsg(`接管成功：原 PID=${res.killed_pid} 已终止，托管 resume -> ${res.tmux_session}/${res.tmux_pane}`)
+        await loadBootstrap()
+        if (res.tmux_session) {
+          setInspectSession(null)
+          openTmuxSessionDirect(res.tmux_session, `${s.project_name} (${res.tmux_session})`, s.provider, s.cwd)
+        }
+      } else {
+        setTakeoverMsg(`接管失败：${res.reason}`)
+      }
+    } catch (e) {
+      setTakeoverMsg(e instanceof Error ? e.message : '接管请求失败')
+    } finally {
+      setTakeoverBusy(false)
+    }
+  }
 
   const openMessages = (s: Session) => {
     setSelectedSessionKey(s.stable_key)
@@ -81,8 +243,16 @@ export default function App() {
     setPage('projects')
   }
 
+  const jumpableOnlineCount = data ? data.sessions.filter((s) => s.is_online && s.can_jump).length : 0
+
   const navItems: Array<{ id: NavPage; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
     { id: 'overview', label: 'Overview 总览', icon: LayoutDashboard },
+    {
+      id: 'terminals',
+      label: 'Terminals 共享终端',
+      icon: SquareTerminal,
+      badge: openTerminalTabs.length || jumpableOnlineCount || undefined,
+    },
     { id: 'projects', label: 'Projects 工程', icon: FolderGit2 },
     { id: 'sessions', label: 'Sessions 会话', icon: ListTree, badge: data?.overview.online_sessions },
     {
@@ -93,8 +263,58 @@ export default function App() {
     },
     { id: 'messages', label: 'Messages 消息中心', icon: MessageSquareText, badge: data?.overview.unread_count },
     { id: 'usage', label: 'Usage 用量分析', icon: BarChart3 },
+    { id: 'orchestration', label: 'Orchestration 总控调度', icon: GitBranch },
     { id: 'diagnostics', label: 'Diagnostics 诊断', icon: Stethoscope },
   ]
+
+  if (authRequired && !authenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#090d16] p-4 text-slate-200">
+        <form
+          onSubmit={handleAuthSubmit}
+          className="w-full max-w-sm space-y-4 rounded-xl border border-slate-800 bg-[#0d1421] p-6 text-xs shadow-2xl"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
+              CC
+            </div>
+            <div>
+              <div className="text-sm font-bold text-white">CCDash 共享终端安全门禁</div>
+              <div className="text-[11px] text-slate-400">当前主机已开启 CCDASH_WEB_TOKEN 访问鉴权</div>
+            </div>
+          </div>
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-300">
+              <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
+              <span>请输入访问口令</span>
+            </label>
+            <input
+              type="password"
+              autoFocus
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="CCDASH_WEB_TOKEN"
+              className="w-full rounded border border-slate-700 bg-[#090d16] px-3 py-2 font-mono text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
+          {authError && (
+            <div className="rounded border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-rose-300">{authError}</div>
+          )}
+          <button
+            type="submit"
+            disabled={authBusy || !tokenInput.trim()}
+            className="w-full rounded bg-emerald-500 py-2 font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+          >
+            {authBusy ? '验证中...' : '解锁进入工作台'}
+          </button>
+        </form>
+      </div>
+    )
+  }
+
+  const showWorkspaceInPage = page === 'terminals'
+  const showWorkspaceInDrawer = page !== 'terminals' && drawerVisible
+  const keepWorkspaceHiddenAlive = page !== 'terminals' && !drawerVisible && openTerminalTabs.length > 0
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#090d16] text-slate-200">
@@ -106,7 +326,7 @@ export default function App() {
           </div>
           <div>
             <div className="text-sm font-bold tracking-tight text-white">CCDash</div>
-            <div className="text-[10px] text-slate-500">AI 多 Agent 总控工作台</div>
+            <div className="text-[10px] text-slate-500">AI &amp; 共享终端总控工作台</div>
           </div>
         </div>
 
@@ -134,7 +354,9 @@ export default function App() {
                     className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
                       item.id === 'inbox' || item.id === 'messages'
                         ? 'bg-orange-500/20 text-orange-300'
-                        : 'bg-slate-800 text-slate-300'
+                        : item.id === 'terminals'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-slate-800 text-slate-300'
                     }`}
                   >
                     {item.badge}
@@ -168,29 +390,55 @@ export default function App() {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={loadBootstrap}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-cyan-500/50 hover:text-white"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> 立即同步
-          </button>
+          <div className="flex items-center gap-2">
+            {page !== 'terminals' && openTerminalTabs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerVisible((v) => !v)
+                  setDrawerExpanded(true)
+                }}
+                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
+              >
+                <SquareTerminal className="h-3.5 w-3.5" />
+                {drawerVisible ? `隐藏终端抽屉 (${openTerminalTabs.length})` : `展开共享终端 (${openTerminalTabs.length})`}
+              </button>
+            )}
+            {page !== 'terminals' && openTerminalTabs.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setPage('terminals')}
+                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
+              >
+                <Terminal className="h-3.5 w-3.5" /> 共享终端工作台
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={loadBootstrap}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-cyan-500/50 hover:text-white"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> 立即同步
+            </button>
+          </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto p-4">
+        {/* 非终端专页的主内容视图 */}
+        <main className={showWorkspaceInPage ? 'hidden' : 'min-h-0 flex-1 overflow-y-auto p-4'}>
           {error && (
             <div className="mb-3 rounded border border-red-500/40 bg-red-950/30 px-4 py-2 text-xs text-red-300">
               {error}
             </div>
           )}
           {!data ? (
-            <div className="py-20 text-center text-xs text-slate-500">正在同步远端 Claude & Codex 会话数据...</div>
+            <div className="py-20 text-center text-xs text-slate-500">正在同步远端 Claude / Codex / 共享终端数据...</div>
           ) : (
             <>
               {page === 'overview' && (
                 <OverviewPage
                   data={data}
                   onOpenMessages={openMessages}
+                  onOpenTerminal={openSessionTerminal}
                   onSelectProject={openProject}
                   onInspectSession={setInspectSession}
                 />
@@ -201,6 +449,7 @@ export default function App() {
                   sessions={data.sessions}
                   initialProjectKey={selectedProjectKey}
                   onOpenMessages={openMessages}
+                  onOpenTerminal={openSessionTerminal}
                   onInspectSession={setInspectSession}
                 />
               )}
@@ -208,6 +457,7 @@ export default function App() {
                 <SessionsPage
                   sessions={data.sessions}
                   onOpenMessages={openMessages}
+                  onOpenTerminal={openSessionTerminal}
                   onInspectSession={setInspectSession}
                 />
               )}
@@ -215,6 +465,7 @@ export default function App() {
                 <InboxPage
                   sessions={data.sessions}
                   onOpenMessages={openMessages}
+                  onOpenTerminal={openSessionTerminal}
                   onRefresh={loadBootstrap}
                 />
               )}
@@ -224,14 +475,49 @@ export default function App() {
                   sessions={data.sessions}
                   selectedSessionKey={selectedSessionKey}
                   onSelectSession={setSelectedSessionKey}
+                  onOpenTerminal={openSessionTerminal}
+                  onOpenTmuxSession={openTmuxSessionDirect}
                   onReadUpdated={loadBootstrap}
                 />
               )}
               {page === 'usage' && <UsagePage data={data} projects={data.projects} />}
+              {page === 'orchestration' && <OrchestrationPage onOpenTmuxSession={openTmuxSessionDirect} />}
               {page === 'diagnostics' && <DiagnosticsPage />}
             </>
           )}
         </main>
+
+        {/* 单一持久化的共享终端实例宿主：在专页与底部抽屉间切换绝不销毁 xterm / WebSocket */}
+        {(showWorkspaceInPage || showWorkspaceInDrawer || keepWorkspaceHiddenAlive) && (
+          <div
+            className={
+              showWorkspaceInPage
+                ? 'min-h-0 flex-1 overflow-hidden p-4'
+                : showWorkspaceInDrawer
+                  ? drawerExpanded
+                    ? 'h-[44vh] min-h-[260px] shrink-0 border-t-2 border-emerald-500/40 shadow-2xl'
+                    : 'shrink-0 border-t border-slate-800'
+                  : 'hidden'
+            }
+          >
+            <TerminalWorkspace
+              mode={showWorkspaceInPage ? 'page' : 'drawer'}
+              projects={data?.projects || []}
+              openTabs={openTerminalTabs}
+              activeTabSession={activeTerminalSession}
+              splitTabSession={splitTerminalSession}
+              drawerExpanded={drawerExpanded}
+              onSelectTab={setActiveTerminalSession}
+              onSetSplitTab={setSplitTerminalSession}
+              onOpenTerminal={openTerminalTab}
+              onDetachTab={detachTerminalTab}
+              onToggleDrawerExpand={() => setDrawerExpanded((v) => !v)}
+              onCloseDrawer={() => setDrawerVisible(false)}
+              onSwitchToFullPage={() => setPage('terminals')}
+              onRefreshGlobal={loadBootstrap}
+            />
+          </div>
+        )}
       </div>
 
       {/* 会话详情与诊断抽屉 */}
@@ -255,9 +541,12 @@ export default function App() {
             <div className="mt-4 flex-1 space-y-3 overflow-y-auto">
               <CopyCommandBar
                 command={inspectSession.entry.powershell_command}
-                label={inspectSession.can_jump ? '进入原始终端命令' : '只读会话说明'}
+                label={inspectSession.can_jump ? 'SSH / PowerShell 同屏进入命令' : '只读会话说明'}
                 note={inspectSession.entry.note}
               />
+              {takeoverMsg && (
+                <div className="rounded border border-cyan-500/40 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-200">{takeoverMsg}</div>
+              )}
               <div className="space-y-2 rounded border border-slate-800 bg-[#0b101b] p-3">
                 <div><span className="text-slate-500">完整 SID：</span><code className="font-mono text-slate-200">{inspectSession.session_id}</code></div>
                 <div><span className="text-slate-500">工程路径：</span><span className="font-mono text-slate-300">{inspectSession.cwd}</span></div>
@@ -307,7 +596,30 @@ export default function App() {
               )}
             </div>
 
-            <div className="mt-3 flex justify-end gap-2 border-t border-slate-800 pt-3">
+            <div className="mt-3 flex flex-wrap justify-end gap-2 border-t border-slate-800 pt-3">
+              {inspectSession.can_jump && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = inspectSession
+                    setInspectSession(null)
+                    openSessionTerminal(target)
+                  }}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Terminal className="h-3.5 w-3.5" /> 进入共享终端
+                </button>
+              )}
+              {inspectSession.can_takeover && (
+                <button
+                  type="button"
+                  disabled={takeoverBusy}
+                  onClick={() => handleTakeover(inspectSession)}
+                  className="rounded bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {takeoverBusy ? '接管中...' : '接管并打开网页终端'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

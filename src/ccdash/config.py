@@ -24,6 +24,9 @@ class CCDashConfig:
     web_port: int
     refresh_interval_ms: int
     message_poll_ms: int
+    orchestration_interval_ms: int = 1000
+    web_token: str = ""
+    web_clients_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> "CCDashConfig":
@@ -43,6 +46,8 @@ class CCDashConfig:
         web_port = int(os.environ.get("CCDASH_WEB_PORT", "18799"))
         refresh_interval_ms = int(os.environ.get("CCDASH_REFRESH_MS", "1500"))
         message_poll_ms = int(os.environ.get("CCDASH_MESSAGE_POLL_MS", "500"))
+        orchestration_interval_ms = int(os.environ.get("CCDASH_ORCH_INTERVAL_MS", "1000"))
+        web_token = os.environ.get("CCDASH_WEB_TOKEN", "").strip()
 
         return cls(
             home_dir=home_dir,
@@ -58,8 +63,16 @@ class CCDashConfig:
             web_port=web_port,
             refresh_interval_ms=refresh_interval_ms,
             message_poll_ms=message_poll_ms,
+            orchestration_interval_ms=orchestration_interval_ms,
+            web_token=web_token,
+            web_clients_dir=data_dir / "web_clients",
         )
+
+    @property
+    def resolved_web_clients_dir(self) -> Path:
+        return self.web_clients_dir or (self.data_dir / "web_clients")
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.managed_dir.mkdir(parents=True, exist_ok=True)
+        self.resolved_web_clients_dir.mkdir(parents=True, exist_ok=True)

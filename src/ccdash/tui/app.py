@@ -11,6 +11,7 @@ import time
 from typing import Any, Optional
 
 from ..core.service import CCDashService
+from ..core.takeover import takeover_external
 from ..models import Message, Project, RuntimeStatus, Session
 from ..tmux_ctrl.jump import execute_jump
 from .input_parser import ClickArbitrator, InputEvent, StreamInputParser
@@ -210,6 +211,57 @@ class CCDashTUI:
             return
         self._trigger_jump_session(only.provider, only.session_id, source_client, action=action)
 
+    def _open_takeover_confirm(self, provider: str, session_id: str) -> None:
+        s = next((x for x in self._sessions if x.provider == provider and x.session_id == session_id), None)
+        if not s:
+            self._set_banner("未找到目标会话", is_error=True)
+            return
+        if not s.can_takeover:
+            self._set_banner(f"该会话不可接管：{s.takeover_reason or s.jump_reason}", is_error=True)
+            return
+        if self.state.page in ("home", "project_detail", "session_detail", "messages"):
+            self.state.takeover_return_page = self.state.page
+        else:
+            self.state.takeover_return_page = "home"
+        self.state.pending_takeover_key = s.stable_key
+        self.state.takeover_confirm_stage = 1
+        self.state.page = "takeover_confirm"
+        self._needs_redraw = True
+
+    def _cancel_takeover_confirm(self) -> None:
+        ret = self.state.takeover_return_page or "home"
+        self.state.page = ret
+        self.state.pending_takeover_key = None
+        self.state.takeover_confirm_stage = 1
+        self._needs_redraw = True
+
+    def _confirm_takeover(self) -> None:
+        key = self.state.pending_takeover_key
+        if not key:
+            self._cancel_takeover_confirm()
+            return
+        prov, sid = key.split(":", 1)
+        s = next((x for x in self._sessions if x.stable_key == key), None)
+        if not s:
+            self._set_banner("目标会话已消失，取消接管", is_error=True)
+            self._cancel_takeover_confirm()
+            return
+        stage = max(1, self.state.takeover_confirm_stage)
+        if s.takeover_requires_strong_confirm and stage < 2:
+            self.state.takeover_confirm_stage = 2
+            self._needs_redraw = True
+            return
+        force = stage >= 2
+        res = takeover_external(self.service, prov, sid, force=force)
+        self.state.pending_takeover_key = None
+        self.state.takeover_confirm_stage = 1
+        self.state.page = self.state.takeover_return_page or "home"
+        if res.ok:
+            self._set_banner(f"接管成功: 原 PID={res.killed_pid} 已终止，托管 resume -> {res.tmux_session}/{res.tmux_pane}")
+        else:
+            self._set_banner(f"接管失败: {res.reason}", is_error=True)
+        self.refresh_data(full_history=False)
+
     def handle_event(self, ev: InputEvent, *, now: Optional[float] = None) -> bool:
         """处理单条输入事件，返回 False 表示请求退出 TUI。"""
         if ev.kind == "invalid":
@@ -249,6 +301,9 @@ class CCDashTUI:
             return False
 
         if k == "ESC":
+            if self.state.page == "takeover_confirm":
+                self._cancel_takeover_confirm()
+                return True
             if self.state.page == "messages":
                 self._confirm_viewed_on_leave_messages()
                 self.state.page = "home"
@@ -292,10 +347,11 @@ class CCDashTUI:
             return True
 
         if k == "f":
-            order = [None, "claude", "codex"]
-            self.state.provider_filter = order[(order.index(self.state.provider_filter) + 1) % len(order)]
+            order = [None, "claude", "codex", "shell"]
+            cur = self.state.provider_filter if self.state.provider_filter in order else None
+            self.state.provider_filter = order[(order.index(cur) + 1) % len(order)]
             self.refresh_data(full_history=False)
-            self._set_banner(f"AI 筛选: {self.state.provider_filter or '全部'}")
+            self._set_banner(f"类型筛选: {self.state.provider_filter or '全部'}")
             return True
 
         if k == "t":
@@ -336,6 +392,9 @@ class CCDashTUI:
             return True
 
         if k == "ENTER":
+            if self.state.page == "takeover_confirm":
+                self._confirm_takeover()
+                return True
             if self.state.page == "home" and self.state.focus_section == "projects":
                 if self.state.selected_project_key:
                     self._open_project_detail(self.state.selected_project_key)
@@ -375,6 +434,16 @@ class CCDashTUI:
                     )
                     self.refresh_data(full_history=False)
                     self._set_banner(f"已手动标记已读: {s.provider}:{s.session_id[:8]}")
+            return True
+
+        # 大写 T：对外部只读会话发起「接管」（杀旧 + 托管 resume）确认流程
+        if k == "T":
+            if self.state.page in ("messages", "session_detail") and self.state.active_session_key:
+                prov, sid = self.state.active_session_key.split(":", 1)
+                self._open_takeover_confirm(prov, sid)
+            elif self.state.page in ("home", "project_detail") and self.state.selected_session_key:
+                prov, sid = self.state.selected_session_key.split(":", 1)
+                self._open_takeover_confirm(prov, sid)
             return True
 
         # 大写 J：精准进入当前明确选中的目标（跨所有页面共用同一跳转通路）
@@ -438,6 +507,9 @@ class CCDashTUI:
             "doctor_btn",
             "filter_btn",
             "sort_btn",
+            "takeover_btn",
+            "takeover_confirm_btn",
+            "takeover_cancel_btn",
         }
         if hit.kind in instant_kinds:
             if ev.kind != "mouse_down":
@@ -501,6 +573,12 @@ class CCDashTUI:
             self._handle_key(InputEvent(kind="key", key="f", source_client=source_client))
         elif hit.kind == "sort_btn":
             self._handle_key(InputEvent(kind="key", key="s", source_client=source_client))
+        elif hit.kind == "takeover_btn":
+            self._open_takeover_confirm(hit.provider, hit.session_id)
+        elif hit.kind == "takeover_confirm_btn":
+            self._confirm_takeover()
+        elif hit.kind == "takeover_cancel_btn":
+            self._cancel_takeover_confirm()
 
     def _dispatch_resolved_click(self, act) -> None:
         if act.region_kind == "body":

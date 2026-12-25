@@ -7,12 +7,13 @@ import { ActionCapabilityButton, ProviderBadge, StatusBadge, UnreadBadge } from 
 interface Props {
   sessions: Session[]
   onOpenMessages: (s: Session) => void
+  onOpenTerminal: (s: Session) => void
   onInspectSession: (s: Session) => void
 }
 
-export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInspectSession }) => {
+export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onOpenTerminal, onInspectSession }) => {
   const [query, setQuery] = useState('')
-  const [provider, setProvider] = useState<'all' | 'claude' | 'codex'>('all')
+  const [provider, setProvider] = useState<'all' | 'claude' | 'codex' | 'shell'>('all')
   const [onlyOnline, setOnlyOnline] = useState(false)
   const [onlyUnread, setOnlyUnread] = useState(false)
   const [sortBy, setSortBy] = useState<'default' | 'tokens' | 'recent'>('default')
@@ -52,14 +53,14 @@ export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInsp
           />
         </div>
         <div className="flex overflow-hidden rounded border border-slate-700">
-          {(['all', 'claude', 'codex'] as const).map((p) => (
+          {(['all', 'claude', 'codex', 'shell'] as const).map((p) => (
             <button
               key={p}
               type="button"
               onClick={() => setProvider(p)}
               className={`px-2.5 py-1.5 ${provider === p ? 'bg-cyan-500/20 text-cyan-200' : 'bg-[#0b101b] text-slate-400 hover:text-slate-200'}`}
             >
-              {p === 'all' ? '全部 AI' : p === 'claude' ? 'Claude' : 'Codex'}
+              {p === 'all' ? '全部类型' : p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : 'Shell'}
             </button>
           ))}
         </div>
@@ -122,7 +123,12 @@ export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInsp
                   <div className="font-mono text-[10px] text-slate-500">{s.git_branch || '-'}</div>
                 </td>
                 <td className="whitespace-nowrap px-2 py-2">
-                  <ActionCapabilityButton session={s} onOpenMessages={() => onOpenMessages(s)} compact />
+                  <ActionCapabilityButton
+                    session={s}
+                    onOpenTerminal={onOpenTerminal}
+                    onOpenMessages={() => onOpenMessages(s)}
+                    compact
+                  />
                 </td>
                 <td
                   onClick={() => onOpenMessages(s)}

@@ -1,13 +1,55 @@
-export type Provider = 'claude' | 'codex'
+export type Provider = 'claude' | 'codex' | 'shell'
 export type RuntimeStatus = 'working' | 'waiting' | 'idle' | 'closed' | 'unknown'
 export type NavPage =
   | 'overview'
+  | 'terminals'
   | 'projects'
   | 'sessions'
   | 'inbox'
   | 'messages'
   | 'usage'
   | 'diagnostics'
+  | 'orchestration'
+
+export interface TerminalPeer {
+  client_tty: string
+  source: 'cli' | 'web'
+  width: number
+  height: number
+  pid: number
+  is_self?: boolean
+  readonly?: boolean
+}
+
+export interface SharedTerminalItem {
+  tmux_socket: string
+  tmux_session: string
+  tmux_window: string
+  tmux_pane: string
+  pane_tty: string
+  pane_pid: number
+  current_command: string
+  cwd: string
+  provider: Provider
+  session_id: string
+  stable_key: string
+  project_name: string
+  title: string
+  status: RuntimeStatus | string
+  status_reason: string
+  attached_clients: number
+  cli_clients: number
+  web_clients: number
+  peers: TerminalPeer[]
+  local_attach_command: string
+  ssh_attach_command: string
+}
+
+export interface AuthStatus {
+  auth_required: boolean
+  authenticated: boolean
+  host?: string
+}
 
 export interface TokenUsage {
   input_tokens: number | null
@@ -35,6 +77,10 @@ export interface TerminalBinding {
   pane_pid: number | null
   managed: boolean
   source_kind: string
+  attached_clients?: number
+  cli_clients?: number
+  web_clients?: number
+  peers?: TerminalPeer[]
 }
 
 export interface RuntimeInstance {
@@ -54,6 +100,8 @@ export interface RuntimeInstance {
 
 export interface EntryCommand {
   can_jump: boolean
+  can_takeover?: boolean
+  tmux_session?: string | null
   powershell_command: string
   remote_command: string
   pane: string | null
@@ -88,6 +136,9 @@ export interface Session {
   read_reason: string
   can_jump: boolean
   jump_reason: string
+  can_takeover: boolean
+  takeover_reason: string
+  takeover_requires_strong_confirm: boolean
   status: RuntimeStatus
   status_label: string
   status_reason: string
@@ -126,6 +177,7 @@ export interface Project {
   online_sessions: number
   claude_sessions: number
   codex_sessions: number
+  shell_sessions?: number
   working_count: number
   waiting_count: number
   unread_count: number
@@ -148,6 +200,7 @@ export interface OverviewStats {
   recent_5m_tokens: number
   claude_sessions: number
   codex_sessions: number
+  shell_sessions?: number
   online_sessions: number
   working_count: number
   waiting_count: number
@@ -222,6 +275,10 @@ export interface DoctorReport {
   storage: Record<string, boolean>
   tmux: {
     socket: string
+    binary?: string
+    version?: string
+    min_required?: string
+    version_ok?: boolean
     server_running: boolean
     desk_exists: boolean
     desk_error: string | null
@@ -242,5 +299,111 @@ export interface DoctorReport {
     jump_reason: string
     association_reason: string
   }>
+  hooks?: {
+    installed: boolean
+    files: Array<{ shell: string; rc_file: string; exists: boolean; installed: boolean; conflicts: Array<{ path: string; line_no: number; line: string }> }>
+  }
   issues: Array<{ severity: string; scope: string; message: string }>
+}
+
+export type OrchTaskStatus =
+  | 'pending'
+  | 'ready'
+  | 'awaiting_approval'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+
+export interface OrchestrationTask {
+  graph_id: string
+  task_key: string
+  title: string
+  prompt: string
+  provider: Provider
+  cwd: string
+  depends_on: string[]
+  status: OrchTaskStatus
+  priority: number
+  max_retries: number
+  retry_count: number
+  approval_required: boolean
+  approved: boolean
+  timeout_s: number
+  order_index: number
+  tmux_session: string | null
+  tmux_pane: string | null
+  tmux_socket: string | null
+  assigned_session_id: string | null
+  assigned_provider: string | null
+  dispatch_started_at_ms: number | null
+  prompt_injected: boolean
+  result_summary: string
+  last_error: string
+  created_at_ms: number
+  started_at_ms: number | null
+  completed_at_ms: number | null
+}
+
+export interface OrchestrationEvent {
+  id: number
+  graph_id: string
+  task_key: string
+  timestamp_ms: number
+  kind: string
+  message: string
+  data: Record<string, unknown>
+}
+
+export interface OrchestrationGraph {
+  id: string
+  name: string
+  goal: string
+  status: string
+  cwd: string
+  provider: Provider
+  max_concurrency: number
+  default_timeout_s: number
+  config: Record<string, unknown>
+  created_at_ms: number
+  updated_at_ms: number
+  tasks?: OrchestrationTask[]
+  events?: OrchestrationEvent[]
+  counts?: Record<string, number>
+  task_total?: number
+}
+
+export interface BotProposedAction {
+  action: string
+  graph_id: string
+  task_key: string
+  args: Record<string, unknown>
+  summary: string
+  risk: 'normal' | 'high'
+  valid: boolean
+  error?: string
+}
+
+export interface BotActionResult {
+  ok: boolean
+  action: string
+  summary: string
+  error?: string
+  result?: Record<string, unknown>
+}
+
+export interface BotMessage {
+  id: number
+  session_id: string
+  user_text: string
+  bot_reply: string
+  proposed_actions: BotProposedAction[]
+  status: 'answered' | 'pending_confirm' | 'executed' | 'cancelled' | string
+  graph_id: string | null
+  provider: string | null
+  created_at_ms: number
+  decided_at_ms: number | null
+  results: BotActionResult[]
+  error_text: string
+  brain_source?: string
 }

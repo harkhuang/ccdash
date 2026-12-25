@@ -18,8 +18,20 @@ if tmux -L "$SOCKET" has-session -t "=$DESK" 2>/dev/null; then
   tmux -L "$SOCKET" kill-session -t "=$DESK" || true
 fi
 
+echo "[CCDash Uninstall] 移除 shell 透明托管钩子..."
+if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+  "$ROOT_DIR/.venv/bin/python" -m ccdash.cli hooks uninstall || true
+else
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    [ -f "$rc" ] || continue
+    if grep -q '^# >>> ccdash managed hook >>>$' "$rc"; then
+      sed -i '/^# >>> ccdash managed hook >>>$/,/^# <<< ccdash managed hook <<<$/d' "$rc" || true
+    fi
+  done
+fi
+
 echo "[CCDash Uninstall] 移除用户级快捷命令..."
-rm -f "$HOME/.local/bin/ccdash" "$HOME/.local/bin/ccstart" "$HOME/.local/bin/cxstart"
+rm -f "$HOME/.local/bin/ccdash" "$HOME/.local/bin/ccstart" "$HOME/.local/bin/cxstart" "$HOME/.local/bin/agystart"
 
 if [ "${1:-}" = "--purge-data" ]; then
   echo "[CCDash Uninstall] 清理本地数据目录 ~/.local/share/ccdash..."
