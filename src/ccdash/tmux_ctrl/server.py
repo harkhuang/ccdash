@@ -143,7 +143,7 @@ class TmuxController:
         return out
 
     def configure_server(self) -> None:
-        """对专用 server 设置“尽量原生”的选项（只作用于 -L <socket>，不碰用户全局 tmux）。"""
+        """对专用 server 设置“完全原生”的选项（只作用于 -L <socket>，不碰用户全局 tmux）。"""
         for opt in (
             ["set-option", "-g", "status", "off"],
             ["set-option", "-g", "mouse", "on"],
@@ -157,6 +157,10 @@ class TmuxController:
             ["set-option", "-ga", "terminal-features", ",*:RGB"],
         ):
             self.run(opt)
+        # 确保移除旧版本可能残留在常驻 server 中的拦截键位
+        self.run(["unbind-key", "-n", "F12"])
+        for key in ("J", "N"):
+            self.run(["unbind-key", "-T", "root", key])
 
     def is_inside_same_server(self) -> bool:
         tmux_env = os.environ.get("TMUX", "")

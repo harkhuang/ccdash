@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import socket
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -32,6 +33,7 @@ from .. import __version__
 from ..config import CCDashConfig
 from ..core.service import CCDashService
 from ..models import Provider, Session
+from ..tmux_ctrl.launcher import find_running_tmux_session_for_sid, start_background_claude_session
 from .pty_bridge import bridge_tmux_pty
 
 
@@ -123,6 +125,7 @@ def create_app(
 
     app = FastAPI(title="CCDash API", version=__version__)
     app.state.write_token = api_write_token
+    resume_lock = threading.Lock()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -336,36 +339,58 @@ def create_app(
             await websocket.close(code=4400)
             return
 
-        def _locate_live_tmux_session() -> tuple[Optional[str], str]:
-            svc.refresh(full_history=False)
-            s = svc.get_session(provider, session_id)
-            if s is None:
-                svc.refresh(full_history=True)
-                s = svc.get_session(provider, session_id)
-            if s is None:
-                return None, "未找到该 Claude 会话"
-            if not s.is_online or s.runtime is None:
-                return None, "该 Claude 会话已退出（历史会话请查看对话记录）"
-            if not s.can_jump or not s.terminal.tmux_session:
-                return None, s.jump_reason or "该会话未在 ccdash 共享 tmux 中运行，请在终端重新运行 claude"
-            live_proc = svc.verify_live_process(s.runtime.pid, s.runtime.proc_start)
-            if live_proc is None:
-                return None, "目标 Claude 进程已退出"
-            exists, _ = svc.tmux.has_session(s.terminal.tmux_session)
-            if not exists:
-                return None, f"共享 tmux 会话 {s.terminal.tmux_session} 已结束"
-            if s.latest_completed_msg_id or s.latest_completed_msg_ts_ms > 0:
-                svc.read_state_mgr.mark_read_up_to(
-                    provider,
-                    session_id,
-                    message_id=s.latest_completed_msg_id,
-                    timestamp_ms=s.latest_completed_msg_ts_ms,
-                    ordinal=s.latest_completed_msg_ordinal,
-                    source="web:pty",
-                )
-            return s.terminal.tmux_session, ""
+        def _locate_or_resume_tmux_session() -> tuple[Optional[str], str]:
+            with resume_lock:
+                # 1. 优先检查是否已在共享 tmux 中运行
+                direct = find_running_tmux_session_for_sid(cfg, session_id)
+                if direct:
+                    exists, _ = svc.tmux.has_session(direct)
+                    if exists:
+                        return direct, ""
 
-        tmux_sess, err_reason = await asyncio.to_thread(_locate_live_tmux_session)
+                svc.refresh(full_history=False)
+                s = svc.get_session(provider, session_id)
+                if s is None:
+                    svc.refresh(full_history=True)
+                    s = svc.get_session(provider, session_id)
+                if s is None:
+                    return None, "未找到该会话"
+
+                if s.latest_completed_msg_id or s.latest_completed_msg_ts_ms > 0:
+                    svc.read_state_mgr.mark_read_up_to(
+                        provider,
+                        session_id,
+                        message_id=s.latest_completed_msg_id,
+                        timestamp_ms=s.latest_completed_msg_ts_ms,
+                        ordinal=s.latest_completed_msg_ordinal,
+                        source="web:pty",
+                    )
+
+                # 2. 已在线且在共享 tmux 中 -> 直接接入同一终端
+                if s.is_online and s.runtime is not None:
+                    live_proc = svc.verify_live_process(s.runtime.pid, s.runtime.proc_start)
+                    if live_proc is not None:
+                        if s.can_jump and s.terminal.tmux_session:
+                            exists, _ = svc.tmux.has_session(s.terminal.tmux_session)
+                            if exists:
+                                return s.terminal.tmux_session, ""
+                        return None, "该会话正在其他独立终端窗口运行中"
+
+                # 3. 历史已关闭会话 -> 自动在原工程目录无感恢复原生 `claude --resume <sid>`，打开即是原生对话框
+                if not s.is_unlinked and s.can_read:
+                    spawned = start_background_claude_session(
+                        cfg,
+                        ["--resume", session_id],
+                        cwd=s.cwd,
+                        cols=cols,
+                        rows=rows,
+                    )
+                    if spawned:
+                        return spawned, ""
+
+                return None, "当前无法打开该会话终端"
+
+        tmux_sess, err_reason = await asyncio.to_thread(_locate_or_resume_tmux_session)
         await websocket.accept()
         if not tmux_sess:
             await websocket.send_text(

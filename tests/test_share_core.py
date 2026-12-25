@@ -236,3 +236,75 @@ def test_noninteractive_invocation_is_not_wrapped(env):
     )
     assert "CLAUDE-NATIVE-READY args=--version" in out.stdout
     assert launcher.list_sessions(cfg) == []
+
+
+def test_closed_session_auto_resumes_in_web_pty_and_cli_resume_joins_same_terminal(env):
+    """网页点开已关闭的历史会话时，无感自动 `--resume` 拉起原生终端；随后命令行执行 `claude --resume <sid>` 自动共享接入同一终端。"""
+    cfg, sock, outer, real_bin = env
+    hist_sid = "99998888-7777-4666-8555-444433332222"
+    proj_jsonl = cfg.claude_dir / "projects" / "-hist-proj" / f"{hist_sid}.jsonl"
+    proj_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    proj_jsonl.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "hu-1",
+                "sessionId": hist_sid,
+                "cwd": str(real_bin),
+                "timestamp": int(time.time() * 1000) - 5000,
+                "message": {"role": "user", "content": "之前的历史问题"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    svc = CCDashService(cfg)
+    app = create_app(cfg, service=svc, write_token="auto-resume-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            f"/api/sessions/claude/{hist_sid}/pty?cols=120&rows=32&token=auto-resume-tok"
+        ) as ws:
+            buf = bytearray()
+            end = time.time() + 3.0
+            while time.time() < end:
+                ws.send_text('{"type":"ping"}')
+                msg = ws.receive()
+                if msg.get("bytes"):
+                    buf.extend(msg["bytes"])
+                    if f"CLAUDE-NATIVE-READY args=--resume {hist_sid}".encode() in buf:
+                        break
+                time.sleep(0.03)
+            assert f"CLAUDE-NATIVE-READY args=--resume {hist_sid}" in buf.decode("utf-8", errors="ignore")
+
+            # 给自动唤醒的进程写入 <pid>.json 登记，验证命令行执行 `claude --resume <sid>` 直接接入同一个终端（不新建第 2 个会话）
+            ctrl = TmuxController(cfg)
+            panes = ctrl.list_panes()
+            assert len(panes) == 1
+            procs = {p.pid: p for p in scan_user_processes()}
+            tp = next(
+                (p for p in procs.values() if p.tty == panes[0].pane_tty and "claude" in p.cmdline.lower()),
+                procs[panes[0].pane_pid],
+            )
+            (cfg.claude_dir / "sessions" / f"{tp.pid}.json").write_text(
+                json.dumps(
+                    {
+                        "pid": tp.pid,
+                        "procStart": tp.proc_start,
+                        "sessionId": hist_sid,
+                        "cwd": str(real_bin),
+                        "status": "idle",
+                        "startedAt": int(time.time() * 1000),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            _outer(outer, "CLI", _ccdash("run", "claude", "--resume", hist_sid))
+            assert _wait(lambda: f"CLAUDE-NATIVE-READY args=--resume {hist_sid}" in _screen(outer, "CLI"))
+            # 确认依然只有 1 个共享 tmux 会话，且网页与命令行完全共享同一屏幕
+            assert len(ctrl.list_panes()) == 1
+            ws.send_bytes(b"shared-both-ways\r")
+            assert _wait(lambda: "SYNC:shared-both-ways" in _screen(outer, "CLI"))

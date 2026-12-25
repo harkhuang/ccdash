@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Maximize2, RefreshCw, Wifi, WifiOff } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
@@ -9,19 +9,19 @@ import type { Session } from '../types'
 
 interface Props {
   session: Session
-  onSwitchToReader?: () => void
+  onFallbackToReader?: () => void
 }
 
 type ConnState = 'connecting' | 'connected' | 'exited' | 'error'
 
-export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => {
+export const LiveTerminal: React.FC<Props> = ({ session, onFallbackToReader }) => {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const dimsRef = useRef<{ cols: number; rows: number }>({ cols: 120, rows: 36 })
   const [connState, setConnState] = useState<ConnState>('connecting')
-  const [statusNote, setStatusNote] = useState<string>('正在连接原生 Claude 终端...')
-  const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 120, rows: 36 })
+  const [errorNote, setErrorNote] = useState<string>('')
   const [reconnectSeq, setReconnectSeq] = useState(0)
 
   const sendResize = useCallback((cols: number, rows: number, force = false) => {
@@ -30,23 +30,6 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
       ws.send(JSON.stringify({ type: 'resize', cols, rows, force }))
     }
   }, [])
-
-  const fitAndSync = useCallback(
-    (force = false) => {
-      const fit = fitRef.current
-      const term = termRef.current
-      const el = containerRef.current
-      if (!fit || !term || !el || el.clientWidth < 40 || el.clientHeight < 40) return
-      try {
-        fit.fit()
-        setDims({ cols: term.cols, rows: term.rows })
-        sendResize(term.cols, term.rows, force)
-      } catch {
-        // ignore layout race
-      }
-    },
-    [sendResize]
-  )
 
   useEffect(() => {
     const el = containerRef.current
@@ -101,7 +84,7 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     termRef.current = term
     fitRef.current = fitAddon
 
-    // 复制/粘贴体验与本地终端一致：有选区时 Ctrl+C 复制，无选区时发送 SIGINT (\x03)；Ctrl+V 走浏览器原生 paste（自动兼容 Bracketed Paste）
+    // 与原生终端一致：有选区时 Ctrl+C 复制选区，无选区时发送 SIGINT (\x03)；Ctrl+V 交由原生 paste 处理
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== 'keydown') return true
       const isMod = ev.ctrlKey || ev.metaKey
@@ -117,7 +100,6 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
         return true
       }
       if (isMod && (ev.key === 'v' || ev.key === 'V')) {
-        // 交由浏览器原生 paste 事件触发 xterm paste，避免额外写入 \x16
         return false
       }
       return true
@@ -130,7 +112,7 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     }
     const initCols = Math.max(20, term.cols || 120)
     const initRows = Math.max(5, term.rows || 36)
-    setDims({ cols: initCols, rows: initRows })
+    dimsRef.current = { cols: initCols, rows: initRows }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const token = getWriteToken()
@@ -144,7 +126,7 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     )}/pty?${qs.toString()}`
 
     setConnState('connecting')
-    setStatusNote('正在同步原生终端画面...')
+    setErrorNote('')
 
     const ws = new WebSocket(wsUrl)
     ws.binaryType = 'arraybuffer'
@@ -155,12 +137,12 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     ws.onopen = () => {
       if (disposed) return
       setConnState('connected')
-      setStatusNote('与本地 Terminal 实时双向同步中')
+      setErrorNote('')
       window.requestAnimationFrame(() => {
         if (disposed) return
         try {
           fitAddon.fit()
-          setDims({ cols: term.cols, rows: term.rows })
+          dimsRef.current = { cols: term.cols, rows: term.rows }
           ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows, force: true }))
           term.focus()
         } catch {
@@ -181,11 +163,14 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
           if (msg.type === 'error') {
             manualExit = true
             setConnState('error')
-            setStatusNote(msg.message || '无法连接原生终端')
+            setErrorNote(msg.message || '暂时无法打开终端')
+            // 若该会话在其他独立窗口运行，无感切回对话视图，不打扰用户
+            if (onFallbackToReader) {
+              onFallbackToReader()
+            }
           } else if (msg.type === 'exit') {
             manualExit = true
             setConnState('exited')
-            setStatusNote(msg.reason || 'Claude 终端会话已退出')
           }
         } catch {
           term.write(ev.data)
@@ -196,21 +181,23 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     ws.onerror = () => {
       if (disposed || manualExit) return
       setConnState('error')
-      setStatusNote('同步连接中断')
     }
 
     ws.onclose = (ev) => {
       if (disposed || manualExit) return
       if (ev.code === 4401 || ev.code === 4403 || ev.code === 4404) {
+        if (ev.code === 4404 && onFallbackToReader) {
+          onFallbackToReader()
+          return
+        }
         setConnState('error')
-        setStatusNote(ev.code === 4404 ? '该会话已结束或未开启共享' : '终端连接鉴权失败，请刷新页面')
+        setErrorNote('连接已过期，请刷新页面')
         return
       }
       setConnState('connecting')
-      setStatusNote('连接断开，正在自动重连...')
       reconnectTimer = window.setTimeout(() => {
         if (!disposed) setReconnectSeq((n) => n + 1)
-      }, 1500)
+      }, 1200)
     }
 
     const dataDisp = term.onData((data) => {
@@ -230,7 +217,7 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     })
 
     const resizeDisp = term.onResize(({ cols, rows }) => {
-      setDims({ cols, rows })
+      dimsRef.current = { cols, rows }
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'resize', cols, rows }))
       }
@@ -250,7 +237,6 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
     })
     ro.observe(el)
 
-    // 字体加载完成后再校准一次字符网格
     if (document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => {
         if (!disposed) {
@@ -267,6 +253,7 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
       if (!disposed && ws.readyState === WebSocket.OPEN) {
         try {
           fitAddon.fit()
+          dimsRef.current = { cols: term.cols, rows: term.rows }
           ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows, force: true }))
         } catch {
           // ignore
@@ -297,71 +284,33 @@ export const LiveTerminal: React.FC<Props> = ({ session, onSwitchToReader }) => 
   }, [session.session_id, reconnectSeq])
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[#0b0f14]">
-      {/* 极简原生终端同步状态栏 */}
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-[#1e2731] bg-[#0e141b] px-3 text-[12px] text-[#8fa1b0]">
-        <div className="flex min-w-0 items-center gap-2">
-          {connState === 'connected' ? (
-            <Wifi className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          ) : (
-            <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-          )}
-          <span
-            className={`truncate ${
-              connState === 'connected'
-                ? 'text-emerald-300'
-                : connState === 'error'
-                ? 'text-rose-300'
-                : 'text-amber-300'
-            }`}
-          >
-            {statusNote}
+    <div className="relative flex min-h-0 flex-1 flex-col bg-[#0b0f14]">
+      {/* 仅在重连或退出时在右上角显示极简轻提示；正常同步时 0 状态栏干扰，100% 原生沉浸体验 */}
+      {connState !== 'connected' && (
+        <div className="pointer-events-auto absolute right-3 top-2.5 z-20 flex items-center gap-2 rounded-md border border-slate-700/80 bg-[#131b24]/95 px-2.5 py-1 text-xs text-slate-300 shadow-lg">
+          <span>
+            {connState === 'connecting'
+              ? '正在同步对话框…'
+              : connState === 'exited'
+              ? '对话已退出'
+              : errorNote || '连接中断'}
           </span>
-          {session.terminal.tmux_session && (
-            <span className="hidden font-mono text-[11px] text-[#647687] sm:inline">
-              · {session.terminal.tmux_session} ({dims.cols}×{dims.rows})
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              fitAndSync(true)
-              termRef.current?.focus()
-            }}
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#9fb1c1] hover:bg-[#1a2430] hover:text-white"
-            title="将终端画面尺寸适配到当前网页窗口"
-          >
-            <Maximize2 className="h-3 w-3" />
-            <span>适配屏幕</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setReconnectSeq((n) => n + 1)}
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] text-[#9fb1c1] hover:bg-[#1a2430] hover:text-white"
-            title="重新连接原生终端"
-          >
-            <RefreshCw className="h-3 w-3" />
-            <span>重连</span>
-          </button>
-          {(connState === 'exited' || connState === 'error') && onSwitchToReader && (
+          {(connState === 'exited' || connState === 'error') && (
             <button
               type="button"
-              onClick={onSwitchToReader}
-              className="rounded bg-[#1a2d34] px-2 py-0.5 text-[11.5px] font-medium text-[#58e1c3] hover:bg-[#223b44]"
+              onClick={() => setReconnectSeq((n) => n + 1)}
+              className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/30"
             >
-              查看历史对话记录
+              <RefreshCw className="h-3 w-3" />
+              重新打开
             </button>
           )}
         </div>
-      </div>
+      )}
 
-      {/* 1:1 原生 xterm 容器（外层留白，内层 0-padding 供 FitAddon 精确测量像素网格，绝不切底边） */}
       <div
         onMouseDown={() => {
-          sendResize(dims.cols, dims.rows, true)
+          sendResize(dimsRef.current.cols, dimsRef.current.rows, true)
         }}
         className="min-h-0 flex-1 overflow-hidden px-2 py-1.5"
       >

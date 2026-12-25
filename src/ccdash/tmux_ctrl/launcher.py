@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..config import CCDashConfig
+from ..core.proc_scan import scan_user_processes
 from .server import TmuxController, TmuxError
 
 PROVIDERS = ("claude",)
@@ -98,6 +100,129 @@ def _attach(ctrl: TmuxController, name: str) -> int:
     return subprocess.call(ctrl._base_cmd() + ["attach-session", "-t", f"={name}"], env=env)
 
 
+def _extract_resume_target(args: list[str]) -> Optional[str]:
+    """若命令行包含 `--resume <sid>` 或 `-r <sid>`，提取目标 session_id（无值时返回 None）。"""
+    for idx, tok in enumerate(args):
+        if tok in ("--resume", "-r") and idx + 1 < len(args):
+            val = args[idx + 1].strip()
+            if val and not val.startswith("-"):
+                return val
+        if tok.startswith("--resume="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                return val
+    return None
+
+
+def find_running_tmux_session_for_sid(config: CCDashConfig, target_sid: str) -> Optional[str]:
+    """若指定 Claude session_id 已在专用 tmux 中在线运行，直接返回其 tmux_session 名称，避免启动重复副本。"""
+    sessions_dir = config.claude_dir / "sessions"
+    if not sessions_dir.is_dir():
+        return None
+    ctrl = TmuxController(config)
+    panes = ctrl.list_panes()
+    if not panes:
+        return None
+    panes_by_tty = {p.pane_tty: p for p in panes if p.pane_tty}
+    live_by_pid = {p.pid: p for p in scan_user_processes()}
+
+    for reg_file in sessions_dir.glob("*.json"):
+        try:
+            data = json.loads(reg_file.read_text(encoding="utf-8"))
+            sid = str(data.get("sessionId") or "")
+            pid = int(data.get("pid") or 0)
+            pstart = str(data.get("procStart") or "")
+        except Exception:
+            continue
+        if not sid or pid <= 0:
+            continue
+        if sid != target_sid and not sid.startswith(target_sid):
+            continue
+        proc = live_by_pid.get(pid)
+        if not proc or (pstart and str(proc.proc_start) != pstart) or not proc.tty:
+            continue
+        pane = panes_by_tty.get(proc.tty)
+        if pane:
+            return pane.session_name
+    return None
+
+
+def _prune_idle_auto_resumed(ctrl: TmuxController, max_keep: int = 3) -> None:
+    """回收超出数量上限、且当前无任何终端/网页客户端附着的后台自动唤醒会话，防止资源堆积。"""
+    fmt = "#{session_name}\t#{session_attached}\t#{session_created}"
+    proc = ctrl.run(["list-sessions", "-F", fmt])
+    if proc.returncode != 0:
+        return
+    detached_auto: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        sname, attached, created = parts[0], parts[1], parts[2]
+        if sname.startswith("ccr-") and attached == "0":
+            try:
+                detached_auto.append((int(created), sname))
+            except ValueError:
+                detached_auto.append((0, sname))
+    detached_auto.sort()
+    while len(detached_auto) > max_keep:
+        _, victim = detached_auto.pop(0)
+        ctrl.run(["kill-session", "-t", f"={victim}"])
+
+
+def start_background_claude_session(
+    config: CCDashConfig,
+    args: list[str],
+    *,
+    cwd: Optional[str] = None,
+    cols: int = 120,
+    rows: int = 36,
+) -> Optional[str]:
+    """由 Web 端无感唤醒历史 Claude 会话（后台启动于专用 tmux 中，两端可随时共同操作）。"""
+    real = resolve_real_binary("claude", config) or shutil.which("claude")
+    if not real:
+        return None
+    ctrl = TmuxController(config)
+    _prune_idle_auto_resumed(ctrl, max_keep=3)
+
+    work_dir = cwd if (cwd and os.path.isdir(cwd)) else str(config.home_dir)
+    proj = re.sub(r"[^a-zA-Z0-9_-]+", "-", os.path.basename(work_dir.rstrip("/")) or "root").strip("-")[:20] or "work"
+    name = f"ccr-{proj.lower()}-{time.strftime('%H%M%S')}{random.randint(0, 99):02d}"
+
+    env_flags: list[str] = []
+    for k, v in os.environ.items():
+        if k in ("TMUX", "TMUX_PANE") or "\n" in v or "=" in k or not k:
+            continue
+        env_flags += ["-e", f"{k}={v}"]
+    env_flags += ["-e", "CCDASH_SHARED=1"]
+
+    safe_cols = max(20, min(int(cols or 120), 500))
+    safe_rows = max(5, min(int(rows or 36), 250))
+    proc = ctrl.run(
+        [
+            "new-session",
+            "-d",
+            "-x",
+            str(safe_cols),
+            "-y",
+            str(safe_rows),
+            "-s",
+            name,
+            "-c",
+            work_dir,
+            *env_flags,
+            "--",
+            real,
+            *args,
+        ],
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    ctrl.configure_server()
+    return name
+
+
 def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
     """`ccdash run claude [args...]`：原生启动 claude，并默认共享给 Web 与其他终端。"""
     if provider not in PROVIDERS:
@@ -112,6 +237,15 @@ def run_agent(config: CCDashConfig, provider: str, args: list[str]) -> int:
         os.execv(real, [real, *args])
 
     ctrl = TmuxController(config)
+
+    # 若用户执行 `claude --resume <sid>` 且该会话此刻已在共享 tmux 中运行，直接无缝接入同一对话框
+    resume_sid = _extract_resume_target(args)
+    if resume_sid:
+        existing_tmux = find_running_tmux_session_for_sid(config, resume_sid)
+        if existing_tmux:
+            ctrl.configure_server()
+            return _attach(ctrl, existing_tmux)
+
     cwd = os.getcwd()
     name = _session_name(provider, cwd)
     cols, rows = _term_size()
@@ -149,7 +283,7 @@ def list_sessions(config: CCDashConfig) -> list[dict[str, str]]:
         return out
     for line in proc.stdout.splitlines():
         p = line.split("\t")
-        if len(p) < 5 or not p[0].startswith("cc-"):
+        if len(p) < 5 or not (p[0].startswith("cc-") or p[0].startswith("ccr-")):
             continue
         out.append({"name": p[0], "provider": "claude", "clients": p[1], "created": p[2], "cwd": p[3]})
     return out

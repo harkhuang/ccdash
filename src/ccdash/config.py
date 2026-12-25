@@ -29,7 +29,7 @@ class CCDashConfig:
             os.environ.get("CCDASH_CLAUDE_DIR", str(home_dir / ".claude"))
         ).resolve()
         tmux_socket = os.environ.get("CCDASH_TMUX_SOCKET", "ccdash").strip() or "ccdash"
-        web_host = os.environ.get("CCDASH_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        web_host = os.environ.get("CCDASH_WEB_HOST", "0.0.0.0").strip() or "0.0.0.0"
         web_port = int(os.environ.get("CCDASH_WEB_PORT", "18799"))
 
         return cls(
