@@ -1,4 +1,4 @@
-# CCDash V1.0 — 个人 AI 多 Agent 总控工作台
+# CCDash V1.1 — 个人 AI 多 Agent 总控工作台
 
 CCDash 是一套面向同时管理多个 **Claude Code** 与 **OpenAI Codex CLI** 会话的个人开发者总控工作台。采用**一套 Python + SQLite 数据核心、两个操作界面（Terminal TUI + Web Dashboard）**，后端统一运行在远端 Linux 开发机，Windows 本地零复杂服务依赖。
 

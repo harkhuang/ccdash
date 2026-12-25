@@ -46,8 +46,8 @@ from .base import (
     summarize_text,
 )
 
-LOCK_ID_RE = re.compile(r"thread-writer-locks[/\\]([0-9a-fA-F-]{8,64})\.lock$")
-ROLLOUT_ID_RE = re.compile(r"rollout-.*-([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})\.jsonl$")
+LOCK_ID_RE = re.compile(r"thread-writer-locks[/\\]([A-Za-z0-9_-]{8,64})\.lock$")
+ROLLOUT_ID_RE = re.compile(r"rollout-.*-([A-Za-z0-9]{8}-[A-Za-z0-9-]{20,40})\.jsonl$")
 
 WAITING_EVENT_TYPES = {
     "exec_approval_request",
@@ -147,6 +147,9 @@ class CodexProvider(ProviderAdapter):
         self.archived_dir = self.codex_dir / "archived_sessions"
         self.state_db_path = self.codex_dir / "state_5.sqlite"
         self.history_db_path = self.codex_dir / "thread_history_1.sqlite"
+        self._mem_cache: dict[str, tuple[int, int, int, ParsedSessionData]] = {}
+        self._sqlite_cache_sig: Optional[tuple[int, int, int, int]] = None
+        self._sqlite_rows_cache: list[dict[str, Any]] = []
 
     def discover_runtime_instances(self, procs: list[ProcInfo]) -> list[RuntimeInstance]:
         codex_procs = [p for p in procs if _is_codex_interactive_process(p)]
@@ -211,17 +214,27 @@ class CodexProvider(ProviderAdapter):
                 files.extend(base.rglob("*.jsonl"))
         return files
 
-    def _parse_rollout_incremental(self, path: Path, db: CCDashDB) -> Optional[ParsedSessionData]:
+    def _parse_rollout_incremental(
+        self,
+        path: Path,
+        db: CCDashDB,
+        prefetched_states: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> Optional[ParsedSessionData]:
         try:
             st = path.stat()
         except OSError:
             return None
 
         spath = str(path)
-        fstate = db.get_file_state(spath)
         file_inode = getattr(st, "st_ino", 0)
         file_mtime_ns = st.st_mtime_ns
         file_size = st.st_size
+
+        cached = self._mem_cache.get(spath)
+        if cached and cached[0] == file_inode and cached[1] == file_mtime_ns and cached[2] == file_size:
+            return cached[3]
+
+        fstate = prefetched_states.get(spath) if prefetched_states is not None else db.get_file_state(spath)
 
         if (
             fstate
@@ -231,7 +244,9 @@ class CodexProvider(ProviderAdapter):
             and fstate["byte_offset"] == file_size
             and fstate["meta"].get("session_id")
         ):
-            return self._meta_to_parsed(spath, fstate["meta"])
+            parsed = self._meta_to_parsed(spath, fstate["meta"])
+            self._mem_cache[spath] = (file_inode, file_mtime_ns, file_size, parsed)
+            return parsed
 
         reset = (
             fstate is None
@@ -407,7 +422,8 @@ class CodexProvider(ProviderAdapter):
                         context_window = int(payload["model_context_window"])
                 elif etype in WAITING_EVENT_TYPES:
                     live_status = "waiting"
-                    live_reason = f"Codex 等待人工确认 ({etype})"
+                    custom_reason = str(payload.get("reason") or payload.get("message") or "").strip()
+                    live_reason = f"{custom_reason} ({etype})" if custom_reason else f"Codex 等待人工确认 ({etype})"
                 elif etype == "task_complete":
                     live_status = "idle"
                     live_reason = "Codex 当前任务已完成 (task_complete)"
@@ -533,7 +549,9 @@ class CodexProvider(ProviderAdapter):
             line_count=line_count,
             meta=meta,
         )
-        return self._meta_to_parsed(spath, meta)
+        parsed = self._meta_to_parsed(spath, meta)
+        self._mem_cache[spath] = (actual_inode, file_mtime_ns, actual_size, parsed)
+        return parsed
 
     def _meta_to_parsed(self, spath: str, meta: dict[str, Any]) -> ParsedSessionData:
         usage_by_resp: dict[str, dict[str, Any]] = meta.get("usage_by_resp") or {}
@@ -612,12 +630,29 @@ class CodexProvider(ProviderAdapter):
             read_reason="Codex rollout JSONL 可读",
         )
 
-    def _merge_state_sqlite(self, out: dict[str, ParsedSessionData], *, limit: int = 300) -> None:
-        """从 ~/.codex/state_5.sqlite 只读补充历史会话元数据（不覆盖实时 JSONL 明细）。"""
+    def _load_state_sqlite_rows_cached(self) -> list[dict[str, Any]]:
+        """按 state_5.sqlite 与其 -wal 文件的 (mtime_ns, size) 缓存全部历史线程，取消 300 条截断。"""
+        if not self.state_db_path.is_file():
+            return []
+        try:
+            st_main = self.state_db_path.stat()
+            wal_path = Path(str(self.state_db_path) + "-wal")
+            st_wal = wal_path.stat() if wal_path.is_file() else None
+            sig = (
+                st_main.st_mtime_ns,
+                st_main.st_size,
+                st_wal.st_mtime_ns if st_wal else 0,
+                st_wal.st_size if st_wal else 0,
+            )
+        except OSError:
+            return []
+
+        if self._sqlite_cache_sig == sig:
+            return self._sqlite_rows_cache
+
         conn = _open_ro_sqlite(self.state_db_path)
         if not conn:
-            return
-        has_history_db = self.history_db_path.is_file()
+            return []
         try:
             rows = conn.execute(
                 """
@@ -625,14 +660,23 @@ class CodexProvider(ProviderAdapter):
                        cwd, title, preview, first_user_message, tokens_used, git_branch, model, archived
                 FROM threads
                 ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
-                LIMIT ?
-                """,
-                (limit,),
+                """
             ).fetchall()
+            cached = [dict(r) for r in rows]
         except Exception:
             conn.close()
-            return
+            return []
         conn.close()
+        self._sqlite_cache_sig = sig
+        self._sqlite_rows_cache = cached
+        return cached
+
+    def _merge_state_sqlite(self, out: dict[str, ParsedSessionData]) -> None:
+        """从 ~/.codex/state_5.sqlite 只读全量补充历史会话元数据（不截断、不覆盖实时 JSONL 明细）。"""
+        rows = self._load_state_sqlite_rows_cached()
+        if not rows:
+            return
+        has_history_db = self.history_db_path.is_file()
 
         for r in rows:
             sid = str(r["id"])
@@ -664,11 +708,12 @@ class CodexProvider(ProviderAdapter):
                 model=r["model"],
                 accounting_note="来自 Codex state_5.sqlite threads.tokens_used（rollout 已归档，细分项不可用）",
             )
+            rp = r["rollout_path"]
             out[sid] = ParsedSessionData(
                 provider=self.provider_name,
                 session_id=sid,
                 cwd=str(r["cwd"] or "unknown"),
-                source_path=str(r["rollout_path"]) if r["rollout_path"] and os.path.exists(str(r["rollout_path"])) else None,
+                source_path=str(rp) if rp and os.path.exists(str(rp)) else None,
                 history_backend="codex_sqlite" if has_history_db else "none",
                 git_branch=r["git_branch"],
                 title=title,
@@ -693,13 +738,26 @@ class CodexProvider(ProviderAdapter):
     ) -> dict[str, ParsedSessionData]:
         out: dict[str, ParsedSessionData] = {}
         files = self._iter_rollout_files()
-        files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+        need_db = False
+        file_stats: list[tuple[Path, os.stat_result]] = []
         for p in files:
-            parsed = self._parse_rollout_incremental(p, db)
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            file_stats.append((p, st))
+            c = self._mem_cache.get(str(p))
+            if not (c and c[0] == getattr(st, "st_ino", 0) and c[1] == st.st_mtime_ns and c[2] == st.st_size):
+                need_db = True
+
+        prefetched = db.get_all_file_states(self.provider_name) if need_db else {}
+        file_stats.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
+        for p, _ in file_stats:
+            parsed = self._parse_rollout_incremental(p, db, prefetched_states=prefetched)
             if parsed:
                 out[parsed.session_id] = parsed
         if full_history:
-            self._merge_state_sqlite(out, limit=300)
+            self._merge_state_sqlite(out)
         return out
 
     def load_messages(

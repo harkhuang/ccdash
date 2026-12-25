@@ -32,7 +32,7 @@ exec "$VENV_DIR/bin/python" -m ccdash.cli "\$@"
 EOF
 chmod +x "$BIN_DIR/ccdash"
 
-# 便捷启动别名：ccstart / cxstart
+# 便捷启动别名：ccstart / cxstart / agystart
 cat > "$BIN_DIR/ccstart" <<EOF
 #!/usr/bin/env bash
 exec "$BIN_DIR/ccdash" start claude "\$@"
@@ -44,6 +44,12 @@ cat > "$BIN_DIR/cxstart" <<EOF
 exec "$BIN_DIR/ccdash" start codex "\$@"
 EOF
 chmod +x "$BIN_DIR/cxstart"
+
+cat > "$BIN_DIR/agystart" <<EOF
+#!/usr/bin/env bash
+exec "$BIN_DIR/ccdash" start agy "\$@"
+EOF
+chmod +x "$BIN_DIR/agystart"
 
 # 3. 构建 Web 前端（React + TypeScript + Vite）
 if [ -d "$ROOT_DIR/web" ] && command -v npm >/dev/null 2>&1; then

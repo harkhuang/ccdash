@@ -16,6 +16,7 @@ from typing import Any, Optional
 class Provider(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
+    AGY = "agy"
 
 
 class RuntimeStatus(str, Enum):
@@ -284,6 +285,7 @@ class Project:
     online_sessions: int = 0
     claude_sessions: int = 0
     codex_sessions: int = 0
+    agy_sessions: int = 0
     working_count: int = 0
     waiting_count: int = 0
     unread_count: int = 0

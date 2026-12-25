@@ -19,7 +19,7 @@ if tmux -L "$SOCKET" has-session -t "=$DESK" 2>/dev/null; then
 fi
 
 echo "[CCDash Uninstall] 移除用户级快捷命令..."
-rm -f "$HOME/.local/bin/ccdash" "$HOME/.local/bin/ccstart" "$HOME/.local/bin/cxstart"
+rm -f "$HOME/.local/bin/ccdash" "$HOME/.local/bin/ccstart" "$HOME/.local/bin/cxstart" "$HOME/.local/bin/agystart"
 
 if [ "${1:-}" = "--purge-data" ]; then
   echo "[CCDash Uninstall] 清理本地数据目录 ~/.local/share/ccdash..."

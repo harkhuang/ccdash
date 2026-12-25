@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ccdash"
-version = "1.0.0"
+version = "1.1.0"
 description = "CCDash — 个人 AI 多 Agent 总控工作台 (Claude Code + Codex CLI)"
 readme = "README.md"
 requires-python = ">=3.11"

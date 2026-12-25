@@ -6,9 +6,10 @@
   ccdash tui [--once]       # 在当前终端直接运行 TUI（--once 输出单帧用于检查）
   ccdash start claude [...] # 在专用 tmux 中启动可共享的原生 Claude Code
   ccdash start codex [...]  # 在专用 tmux 中启动可共享的原生 Codex CLI
+  ccdash start agy [...]    # 在专用 tmux 中启动可共享的原生 Antigravity CLI（默认不自动跳过权限确认）
   ccdash web [--port 18787] # 启动 Web Dashboard 后端（默认仅监听 127.0.0.1）
   ccdash doctor [--json]    # 运行环境、进程发现与 tmux 自检
-  ccdash list [--json]      # 列出所有发现的 Claude / Codex 会话
+  ccdash list [--json]      # 列出所有发现的 Claude / Codex / Agy 会话
   ccdash jump <provider> <sid> --client <tty>  # 执行精准定向跳转
 """
 
@@ -70,8 +71,8 @@ def _cmd_doctor(config: CCDashConfig, as_json: bool) -> int:
     tm = rep["tmux"]
     print(f"CCDash Doctor v{__version__} ({rep['checked_at']})")
     print(f"  数据目录: {rep['config']['data_dir']}")
-    print(f"  OS 进程 : Claude={d['os_claude_procs']}  Codex交互={d['os_codex_interactive_procs']}  Codex守护(忽略)={d['os_codex_daemon_procs_ignored']}")
-    print(f"  发现会话: 总计={d['total_discovered_sessions']} (Claude={d['claude_sessions']}, Codex={d['codex_sessions']})  在线={d['online_sessions']}  可跳={d['jumpable_sessions']}  待关联={d['unlinked_processes']}")
+    print(f"  OS 进程 : Claude={d['os_claude_procs']}  Codex交互={d['os_codex_interactive_procs']}  Codex守护(忽略)={d['os_codex_daemon_procs_ignored']}  Agy={d.get('os_agy_procs', 0)}")
+    print(f"  发现会话: 总计={d['total_discovered_sessions']} (Claude={d['claude_sessions']}, Codex={d['codex_sessions']}, Agy={d.get('agy_sessions', 0)})  在线={d['online_sessions']}  可跳={d['jumpable_sessions']}  待关联={d['unlinked_processes']}")
     print(f"  tmux({tm['socket']}): running={tm['server_running']} desk={tm['desk_exists']} panes={tm['pane_count']} clients={tm['client_count']}")
     if rep["online_details"]:
         print("\n在线实例核验:")
@@ -132,10 +133,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args_in:
         return _cmd_desk(config)
 
-    # 特殊处理 `ccdash start claude|codex [任意透传参数]`，避免 argparse 吞掉原生 CLI 参数
+    # 特殊处理 `ccdash start claude|codex|agy [任意透传参数]`，避免 argparse 吞掉原生 CLI 参数
     if args_in[0] == "start":
-        if len(args_in) < 2 or args_in[1] not in ("claude", "codex"):
-            print("用法: ccdash start <claude|codex> [--detach] [--cwd DIR] [-- 原生参数...]", file=sys.stderr)
+        if len(args_in) < 2 or args_in[1] not in ("claude", "codex", "agy"):
+            print("用法: ccdash start <claude|codex|agy> [--detach] [--cwd DIR] [-- 原生参数...]", file=sys.stderr)
             return 2
         provider = args_in[1]
         rest = args_in[2:]
@@ -182,7 +183,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ls.add_argument("--online", action="store_true")
 
     p_jmp = sub.add_parser("jump", help="精准跳转到指定会话")
-    p_jmp.add_argument("provider", choices=["claude", "codex"])
+    p_jmp.add_argument("provider", choices=["claude", "codex", "agy"])
     p_jmp.add_argument("session_id")
     p_jmp.add_argument("--client", required=True)
 

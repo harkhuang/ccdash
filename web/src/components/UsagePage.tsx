@@ -43,9 +43,10 @@ export const UsagePage: React.FC<Props> = ({ data, projects }) => {
           onChange={(e) => setProvider(e.target.value)}
           className="rounded border border-slate-700 bg-[#0b101b] px-2.5 py-1.5 text-slate-200"
         >
-          <option value="">全部 AI (Claude + Codex)</option>
+          <option value="">全部 AI (Claude + Codex + Agy)</option>
           <option value="claude">仅 Claude Code</option>
           <option value="codex">仅 Codex CLI</option>
+          <option value="agy">仅 Antigravity (Agy)</option>
         </select>
         <select
           value={projectKey}
@@ -69,8 +70,8 @@ export const UsagePage: React.FC<Props> = ({ data, projects }) => {
       </div>
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <TrendChart title="今日逐小时 Token 消耗（Claude vs Codex）" buckets={hourly} height={180} />
-        <TrendChart title="近七日 Token 消耗趋势（Claude vs Codex）" buckets={daily} height={180} />
+        <TrendChart title="今日逐小时 Token 消耗（Claude / Codex / Agy）" buckets={hourly} height={180} />
+        <TrendChart title="近七日 Token 消耗趋势（Claude / Codex / Agy）" buckets={daily} height={180} />
       </div>
 
       {/* 模型消耗明细 */}
@@ -123,6 +124,9 @@ export const UsagePage: React.FC<Props> = ({ data, projects }) => {
         <ul className="space-y-1.5 leading-relaxed">
           <li><strong className="text-cyan-300">Claude Code：</strong>{data.accounting_notes.claude}</li>
           <li><strong className="text-emerald-300">Codex CLI：</strong>{data.accounting_notes.codex}</li>
+          {data.accounting_notes.agy && (
+            <li><strong className="text-violet-300">Antigravity (Agy)：</strong>{data.accounting_notes.agy}</li>
+          )}
         </ul>
       </div>
     </div>

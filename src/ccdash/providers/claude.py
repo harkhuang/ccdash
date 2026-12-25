@@ -183,6 +183,8 @@ class ClaudeProvider(ProviderAdapter):
         self.claude_dir = Path(claude_dir)
         self.sessions_dir = self.claude_dir / "sessions"
         self.projects_dir = self.claude_dir / "projects"
+        # 进程内按 (inode, mtime_ns, size) 缓存已解析结果，未变化文件实现 0 SQLite / 0 JSON 解析开销
+        self._mem_cache: dict[str, tuple[int, int, int, ParsedSessionData]] = {}
 
     def _load_session_registrations(self) -> dict[int, dict[str, Any]]:
         regs: dict[int, dict[str, Any]] = {}
@@ -289,6 +291,7 @@ class ClaudeProvider(ProviderAdapter):
         self,
         path: Path,
         db: CCDashDB,
+        prefetched_states: Optional[dict[str, dict[str, Any]]] = None,
     ) -> Optional[ParsedSessionData]:
         try:
             st = path.stat()
@@ -296,12 +299,18 @@ class ClaudeProvider(ProviderAdapter):
             return None
 
         spath = str(path)
-        fstate = db.get_file_state(spath)
         file_inode = getattr(st, "st_ino", 0)
         file_mtime_ns = st.st_mtime_ns
         file_size = st.st_size
 
-        # 快速路径：未变化直接从 meta 恢复
+        # L1 内存快路径：inode/mtime/size 完全一致直接返回（0 SQL / 0 JSON 反序列化）
+        cached = self._mem_cache.get(spath)
+        if cached and cached[0] == file_inode and cached[1] == file_mtime_ns and cached[2] == file_size:
+            return cached[3]
+
+        fstate = prefetched_states.get(spath) if prefetched_states is not None else db.get_file_state(spath)
+
+        # L2 SQLite 快路径：未变化直接从轻量汇总 meta 恢复
         if (
             fstate
             and fstate["inode"] == file_inode
@@ -310,7 +319,9 @@ class ClaudeProvider(ProviderAdapter):
             and fstate["byte_offset"] == file_size
             and fstate["meta"].get("session_id")
         ):
-            return self._meta_to_parsed(spath, fstate["meta"])
+            parsed = self._meta_to_parsed(spath, fstate["meta"])
+            self._mem_cache[spath] = (file_inode, file_mtime_ns, file_size, parsed)
+            return parsed
 
         # 判断是否需要重置偏移（文件被截断或 inode 变更）
         reset = (
@@ -340,8 +351,24 @@ class ClaudeProvider(ProviderAdapter):
         message_count = int(meta.get("message_count") or 0)
         tool_stats: dict[str, int] = dict(meta.get("tool_stats") or {})
         file_reads: dict[str, int] = dict(meta.get("file_reads") or {})
-        # 去重表：message_id -> usage dict
-        usage_by_msg: dict[str, dict[str, Any]] = dict(meta.get("usage_by_msg") or {})
+        # 轻量汇总计数器 + 有界近期去重窗口（防止 30MB 大文件 meta_json 膨胀至 MB 级！）
+        agg = dict(
+            meta.get("usage_agg")
+            or {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0, "total": 0, "requests": 0}
+        )
+        # 兼容旧版 meta_json 迁移
+        if "usage_by_msg" in meta and agg["requests"] == 0 and meta["usage_by_msg"]:
+            old_map = meta["usage_by_msg"]
+            agg = {
+                "input": sum(v["input"] for v in old_map.values()),
+                "output": sum(v["output"] for v in old_map.values()),
+                "cache_read": sum(v["cache_read"] for v in old_map.values()),
+                "cache_write": sum(v["cache_write"] for v in old_map.values()),
+                "reasoning": sum(v["reasoning"] for v in old_map.values()),
+                "total": sum(v["input"] + v["output"] + v["cache_read"] + v["cache_write"] for v in old_map.values()),
+                "requests": len(old_map),
+            }
+        recent_usage: dict[str, dict[str, int]] = dict(meta.get("recent_usage") or {})
         new_token_events: list[TokenEvent] = []
         last_event_kind = meta.get("last_event_kind")
         context_peak = int(meta.get("context_peak") or 0)
@@ -408,7 +435,7 @@ class ClaudeProvider(ProviderAdapter):
                 elif tools:
                     last_event_kind = "tool_use"
 
-                # Token 去重累计（同一 message.id 只计最大值，避免流式多行重复统计）
+                # Token 去重累计（同一 message.id 只计最大值差额，同时保持 O(1) 体积！）
                 u = msg.get("usage")
                 if isinstance(u, dict):
                     ev_id = str(msg.get("id") or obj.get("requestRef") or obj.get("uuid") or f"line:{line_count}")
@@ -424,26 +451,46 @@ class ClaudeProvider(ProviderAdapter):
                         if ctx > context_peak:
                             context_peak = ctx
 
-                    prev = usage_by_msg.get(ev_id)
-                    merged = {
-                        "input": max(inp, prev["input"]) if prev else inp,
-                        "output": max(out, prev["output"]) if prev else out,
-                        "cache_read": max(c_read, prev["cache_read"]) if prev else c_read,
-                        "cache_write": max(c_write, prev["cache_write"]) if prev else c_write,
-                        "reasoning": max(think, prev["reasoning"]) if prev else think,
-                        "total": max(tot, prev["total"]) if prev else tot,
-                        "context": max(ctx, prev["context"]) if prev else ctx,
-                        "model": model,
-                        "ts": ts_ms or last_activity_ms,
-                    }
-                    usage_by_msg[ev_id] = merged
+                    prev = recent_usage.get(ev_id)
+                    if prev is None:
+                        agg["input"] += inp
+                        agg["output"] += out
+                        agg["cache_read"] += c_read
+                        agg["cache_write"] += c_write
+                        agg["reasoning"] += think
+                        agg["total"] += tot
+                        agg["requests"] += 1
+                        merged = {"input": inp, "output": out, "cache_read": c_read, "cache_write": c_write, "reasoning": think, "total": tot, "context": ctx}
+                    else:
+                        merged = {
+                            "input": max(inp, prev["input"]),
+                            "output": max(out, prev["output"]),
+                            "cache_read": max(c_read, prev["cache_read"]),
+                            "cache_write": max(c_write, prev["cache_write"]),
+                            "reasoning": max(think, prev["reasoning"]),
+                            "total": max(tot, prev["total"]),
+                            "context": max(ctx, prev["context"]),
+                        }
+                        agg["input"] += merged["input"] - prev["input"]
+                        agg["output"] += merged["output"] - prev["output"]
+                        agg["cache_read"] += merged["cache_read"] - prev["cache_read"]
+                        agg["cache_write"] += merged["cache_write"] - prev["cache_write"]
+                        agg["reasoning"] += merged["reasoning"] - prev["reasoning"]
+                        agg["total"] += merged["total"] - prev["total"]
+
+                    recent_usage[ev_id] = merged
+                    # 仅保留最近 32 条 message.id 用于流式分块去重，保持 meta_json < 4KB
+                    if len(recent_usage) > 32:
+                        oldest_key = next(iter(recent_usage))
+                        recent_usage.pop(oldest_key, None)
+
                     proj_key, _ = normalize_project_key(cwd)
                     new_token_events.append(
                         TokenEvent(
                             provider=self.provider_name,
                             session_id=sid,
                             event_id=ev_id,
-                            timestamp_ms=merged["ts"],
+                            timestamp_ms=ts_ms or last_activity_ms,
                             model=model,
                             input_tokens=merged["input"],
                             output_tokens=merged["output"],
@@ -462,7 +509,6 @@ class ClaudeProvider(ProviderAdapter):
         if last_activity_ms == 0:
             last_activity_ms = int(st.st_mtime * 1000)
 
-        # 若仍缺 cwd，从目录编码做保守还原仅用于显示（不用于跳转）
         if not cwd:
             enc = path.parent.name
             if enc.startswith("-"):
@@ -487,7 +533,8 @@ class ClaudeProvider(ProviderAdapter):
             "message_count": message_count,
             "tool_stats": tool_stats,
             "file_reads": file_reads,
-            "usage_by_msg": usage_by_msg,
+            "usage_agg": agg,
+            "recent_usage": recent_usage,
             "last_event_kind": last_event_kind,
             "context_peak": context_peak,
             "last_context": last_context,
@@ -507,28 +554,35 @@ class ClaudeProvider(ProviderAdapter):
             line_count=line_count,
             meta=meta,
         )
-        return self._meta_to_parsed(spath, meta)
+        parsed = self._meta_to_parsed(spath, meta)
+        self._mem_cache[spath] = (actual_inode, file_mtime_ns, actual_size, parsed)
+        return parsed
 
     def _meta_to_parsed(self, spath: str, meta: dict[str, Any]) -> ParsedSessionData:
-        usage_by_msg: dict[str, dict[str, Any]] = meta.get("usage_by_msg") or {}
-        if usage_by_msg:
-            inp = sum(v["input"] for v in usage_by_msg.values())
-            out = sum(v["output"] for v in usage_by_msg.values())
-            c_read = sum(v["cache_read"] for v in usage_by_msg.values())
-            c_write = sum(v["cache_write"] for v in usage_by_msg.values())
-            reas = sum(v["reasoning"] for v in usage_by_msg.values())
-            tot = inp + out + c_read + c_write
+        agg = meta.get("usage_agg")
+        if not agg and meta.get("usage_by_msg"):
+            old_map = meta["usage_by_msg"]
+            agg = {
+                "input": sum(v["input"] for v in old_map.values()),
+                "output": sum(v["output"] for v in old_map.values()),
+                "cache_read": sum(v["cache_read"] for v in old_map.values()),
+                "cache_write": sum(v["cache_write"] for v in old_map.values()),
+                "reasoning": sum(v["reasoning"] for v in old_map.values()),
+                "total": sum(v["input"] + v["output"] + v["cache_read"] + v["cache_write"] for v in old_map.values()),
+                "requests": len(old_map),
+            }
+        if agg and int(agg.get("requests") or 0) > 0:
             usage = TokenUsage(
-                input_tokens=inp,
-                output_tokens=out,
-                cache_read_tokens=c_read,
-                cache_write_tokens=c_write,
-                reasoning_tokens=reas,
-                total_tokens=tot,
+                input_tokens=int(agg.get("input") or 0),
+                output_tokens=int(agg.get("output") or 0),
+                cache_read_tokens=int(agg.get("cache_read") or 0),
+                cache_write_tokens=int(agg.get("cache_write") or 0),
+                reasoning_tokens=int(agg.get("reasoning") or 0),
+                total_tokens=int(agg.get("total") or 0),
                 context_tokens=meta.get("last_context"),
                 context_window=200_000,
                 context_peak_tokens=meta.get("context_peak") or None,
-                requests=len(usage_by_msg),
+                requests=int(agg.get("requests") or 0),
                 model=meta.get("model"),
                 accounting_note="Claude JSONL assistant.message.usage 按 message.id 去重累加 (input+output+cache_read+cache_write)",
             )
@@ -586,10 +640,23 @@ class ClaudeProvider(ProviderAdapter):
     ) -> dict[str, ParsedSessionData]:
         out: dict[str, ParsedSessionData] = {}
         files = self._iter_jsonl_files()
-        # 优先同步最近修改的文件
-        files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+        # 仅当存在未命中进程内缓存的文件时才批量查一次 SQLite，消除热路径 N+1
+        need_db = False
+        file_stats: list[tuple[Path, os.stat_result]] = []
         for p in files:
-            parsed = self._parse_file_incremental(p, db)
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            file_stats.append((p, st))
+            c = self._mem_cache.get(str(p))
+            if not (c and c[0] == getattr(st, "st_ino", 0) and c[1] == st.st_mtime_ns and c[2] == st.st_size):
+                need_db = True
+
+        prefetched = db.get_all_file_states(self.provider_name) if need_db else {}
+        file_stats.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
+        for p, _ in file_stats:
+            parsed = self._parse_file_incremental(p, db, prefetched_states=prefetched)
             if parsed:
                 out[parsed.session_id] = parsed
         return out

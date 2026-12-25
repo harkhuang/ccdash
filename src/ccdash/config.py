@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,11 @@ class CCDashConfig:
     web_port: int
     refresh_interval_ms: int
     message_poll_ms: int
+    agy_dir: Optional[Path] = None
+
+    def __post_init__(self) -> None:
+        if self.agy_dir is None:
+            object.__setattr__(self, "agy_dir", (self.home_dir / ".gemini" / "antigravity-cli").resolve())
 
     @classmethod
     def from_env(cls) -> "CCDashConfig":
@@ -36,6 +42,9 @@ class CCDashConfig:
         ).resolve()
         codex_dir = Path(
             os.environ.get("CCDASH_CODEX_DIR", str(home_dir / ".codex"))
+        ).resolve()
+        agy_dir = Path(
+            os.environ.get("CCDASH_AGY_DIR", str(home_dir / ".gemini" / "antigravity-cli"))
         ).resolve()
         tmux_socket = os.environ.get("CCDASH_TMUX_SOCKET", "ccdash").strip() or "ccdash"
         desk_session_name = os.environ.get("CCDASH_DESK_SESSION", "ccdash-desk").strip() or "ccdash-desk"
@@ -52,6 +61,7 @@ class CCDashConfig:
             jump_log_path=data_dir / "jump.log",
             claude_dir=claude_dir,
             codex_dir=codex_dir,
+            agy_dir=agy_dir,
             tmux_socket=tmux_socket,
             desk_session_name=desk_session_name,
             web_host=web_host,

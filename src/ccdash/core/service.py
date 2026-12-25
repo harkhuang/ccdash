@@ -19,6 +19,7 @@ from ..models import (
     TerminalBinding,
     TokenUsage,
 )
+from ..providers.agy import AgyProvider, _is_agy_interactive_process
 from ..providers.base import ParsedSessionData, normalize_project_key
 from ..providers.claude import ClaudeProvider
 from ..providers.codex import CodexProvider
@@ -27,6 +28,7 @@ from .analytics import aggregate_projects, build_overview_and_trends, local_day_
 from .proc_scan import ProcInfo, scan_user_processes, verify_process_identity
 from .read_state import ReadStateManager, compute_unread
 from .registry import ManagedRecord, ManagedRegistry
+from .sender import SessionSender
 
 
 class CCDashService:
@@ -47,6 +49,7 @@ class CCDashService:
         self.registry = ManagedRegistry(self.config.managed_dir)
         self.claude = ClaudeProvider(self.config.claude_dir)
         self.codex = CodexProvider(self.config.codex_dir)
+        self.agy = AgyProvider(self.config.agy_dir)
         self.tmux = tmux_controller or TmuxController(self.config)
         self._proc_scanner = proc_scanner or scan_user_processes
         self._proc_verifier = proc_verifier or (lambda pid, ps: verify_process_identity(pid, ps))
@@ -54,6 +57,7 @@ class CCDashService:
         self._last_projects: list[Project] = []
         self._last_analytics: dict[str, Any] = {}
         self._last_refresh_ms: int = 0
+        self.sender = SessionSender(self)
 
     def verify_live_process(self, pid: int, expected_proc_start: Optional[str]) -> Optional[ProcInfo]:
         return self._proc_verifier(pid, expected_proc_start)
@@ -151,10 +155,11 @@ class CCDashService:
         panes = self.tmux.list_panes()
         panes_by_tty = {p.pane_tty: p for p in panes if p.pane_tty}
 
-        # 2. 发现双 Provider 运行实例
+        # 2. 发现多 Provider 运行实例
         runtime_instances: list[RuntimeInstance] = []
         runtime_instances.extend(self.claude.discover_runtime_instances(procs))
         runtime_instances.extend(self.codex.discover_runtime_instances(procs))
+        runtime_instances.extend(self.agy.discover_runtime_instances(procs))
 
         runtime_by_key: dict[tuple[str, str], RuntimeInstance] = {}
         unlinked_instances: list[RuntimeInstance] = []
@@ -173,14 +178,17 @@ class CCDashService:
             else:
                 unlinked_instances.append(inst)
 
-        # 3. 增量同步双 Provider 磁盘日志与历史索引
+        # 3. 增量同步各 Provider 磁盘日志与历史索引
         parsed_claude = self.claude.sync_sessions(self.db, full_history=full_history)
         parsed_codex = self.codex.sync_sessions(self.db, full_history=full_history)
+        parsed_agy = self.agy.sync_sessions(self.db, full_history=full_history)
         parsed_all: dict[tuple[str, str], ParsedSessionData] = {}
         for sid, p in parsed_claude.items():
             parsed_all[(Provider.CLAUDE.value, sid)] = p
         for sid, p in parsed_codex.items():
             parsed_all[(Provider.CODEX.value, sid)] = p
+        for sid, p in parsed_agy.items():
+            parsed_all[(Provider.AGY.value, sid)] = p
 
         # 4. 加载全部持久化已读水位
         read_states = self.read_state_mgr.get_all()
@@ -203,8 +211,8 @@ class CCDashService:
                 is_online = True
                 status = rt.status
                 status_reason = rt.status_reason
-                # Codex 运行状态结合最新 rollout 生命周期事件细分
-                if prov == Provider.CODEX.value and parsed and parsed.inferred_live_status:
+                # Codex / Agy 运行状态结合最新生命周期事件 / summaries 状态细分
+                if prov in (Provider.CODEX.value, Provider.AGY.value) and parsed and parsed.inferred_live_status:
                     st_map = {
                         "working": RuntimeStatus.WORKING,
                         "waiting": RuntimeStatus.WAITING,
@@ -478,6 +486,10 @@ class CCDashService:
             msgs, meta = self.codex.load_messages(
                 session_id, source_path, limit=limit, before_ordinal=before_ordinal
             )
+        elif provider == Provider.AGY.value:
+            msgs, meta = self.agy.load_messages(
+                session_id, source_path, limit=limit, before_ordinal=before_ordinal
+            )
         else:
             return [], {"has_more": False}
 
@@ -491,6 +503,10 @@ class CCDashService:
                 from ..providers.claude import _map_claude_status
                 st, rs = _map_claude_status(reg.get("status"))
                 live_status, live_reason = st.value, rs
+        elif provider == Provider.AGY.value and sess and sess.is_online:
+            st_s, rs_s = self.agy.get_live_status(session_id)
+            if st_s:
+                live_status, live_reason = st_s, rs_s
 
         rs_obj = self.read_state_mgr.get(provider, session_id)
         meta["status"] = live_status
@@ -529,8 +545,12 @@ class CCDashService:
         clients = self.tmux.list_clients()
         desk_exists, desk_err = self.tmux.has_session(self.config.desk_session_name)
 
+        claude_instances = self.claude.discover_runtime_instances(procs)
+        codex_instances = self.codex.discover_runtime_instances(procs)
+        agy_instances = self.agy.discover_runtime_instances(procs)
         claude_raw_procs = [p for p in procs if "claude" in p.cmdline.lower() and "ccdash" not in p.cmdline.lower()]
         codex_raw_procs = [p for p in procs if "codex" in p.cmdline.lower() and "ccdash" not in p.cmdline.lower()]
+        agy_raw_procs = [p for p in procs if _is_agy_interactive_process(p)]
         codex_daemon_procs = [
             p for p in codex_raw_procs
             if "app-server" in p.cmdline.lower() or "code-mode-host" in p.cmdline.lower() or "pid-update-loop" in p.cmdline.lower()
@@ -540,6 +560,9 @@ class CCDashService:
         unlinked = [s for s in online_sessions if s.is_unlinked]
         jumpable = [s for s in online_sessions if s.can_jump]
         readonly_online = [s for s in online_sessions if not s.can_jump]
+        claude_all = [s for s in sessions if s.provider == Provider.CLAUDE.value]
+        codex_all = [s for s in sessions if s.provider == Provider.CODEX.value]
+        agy_all = [s for s in sessions if s.provider == Provider.AGY.value]
 
         issues: list[dict[str, str]] = []
         for s in unlinked:
@@ -569,6 +592,7 @@ class CCDashService:
                 "db_path": str(self.config.db_path),
                 "claude_dir": str(self.config.claude_dir),
                 "codex_dir": str(self.config.codex_dir),
+                "agy_dir": str(self.config.agy_dir),
                 "tmux_socket": self.config.tmux_socket,
                 "desk_session": self.config.desk_session_name,
             },
@@ -578,6 +602,8 @@ class CCDashService:
                 "codex_dir_exists": self.config.codex_dir.is_dir(),
                 "codex_state_sqlite_exists": (self.config.codex_dir / "state_5.sqlite").is_file(),
                 "codex_history_sqlite_exists": (self.config.codex_dir / "thread_history_1.sqlite").is_file(),
+                "agy_dir_exists": self.config.agy_dir.is_dir(),
+                "agy_summaries_db_exists": (self.config.agy_dir / "conversation_summaries.db").is_file(),
             },
             "tmux": {
                 "socket": self.config.tmux_socket,
@@ -590,11 +616,25 @@ class CCDashService:
             },
             "discovery": {
                 "os_claude_procs": len(claude_raw_procs),
+                "os_claude_logical_instances": len(claude_instances),
                 "os_codex_interactive_procs": len(codex_raw_procs) - len(codex_daemon_procs),
+                "os_codex_logical_instances": len(codex_instances),
                 "os_codex_daemon_procs_ignored": len(codex_daemon_procs),
+                "os_agy_procs": len(agy_raw_procs),
+                "os_agy_logical_instances": len(agy_instances),
                 "total_discovered_sessions": len(sessions),
-                "claude_sessions": sum(1 for s in sessions if s.provider == Provider.CLAUDE.value),
-                "codex_sessions": sum(1 for s in sessions if s.provider == Provider.CODEX.value),
+                "claude_sessions": len(claude_all),
+                "claude_online": sum(1 for s in claude_all if s.is_online),
+                "claude_readable": sum(1 for s in claude_all if s.can_read),
+                "claude_jumpable": sum(1 for s in claude_all if s.can_jump),
+                "codex_sessions": len(codex_all),
+                "codex_online": sum(1 for s in codex_all if s.is_online),
+                "codex_readable": sum(1 for s in codex_all if s.can_read),
+                "codex_jumpable": sum(1 for s in codex_all if s.can_jump),
+                "agy_sessions": len(agy_all),
+                "agy_online": sum(1 for s in agy_all if s.is_online),
+                "agy_readable": sum(1 for s in agy_all if s.can_read),
+                "agy_jumpable": sum(1 for s in agy_all if s.can_jump),
                 "online_sessions": len(online_sessions),
                 "jumpable_sessions": len(jumpable),
                 "readonly_online_sessions": len(readonly_online),

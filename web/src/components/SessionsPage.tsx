@@ -12,7 +12,7 @@ interface Props {
 
 export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInspectSession }) => {
   const [query, setQuery] = useState('')
-  const [provider, setProvider] = useState<'all' | 'claude' | 'codex'>('all')
+  const [provider, setProvider] = useState<'all' | 'claude' | 'codex' | 'agy'>('all')
   const [onlyOnline, setOnlyOnline] = useState(false)
   const [onlyUnread, setOnlyUnread] = useState(false)
   const [sortBy, setSortBy] = useState<'default' | 'tokens' | 'recent'>('default')
@@ -52,14 +52,14 @@ export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInsp
           />
         </div>
         <div className="flex overflow-hidden rounded border border-slate-700">
-          {(['all', 'claude', 'codex'] as const).map((p) => (
+          {(['all', 'claude', 'codex', 'agy'] as const).map((p) => (
             <button
               key={p}
               type="button"
               onClick={() => setProvider(p)}
               className={`px-2.5 py-1.5 ${provider === p ? 'bg-cyan-500/20 text-cyan-200' : 'bg-[#0b101b] text-slate-400 hover:text-slate-200'}`}
             >
-              {p === 'all' ? '全部 AI' : p === 'claude' ? 'Claude' : 'Codex'}
+              {p === 'all' ? '全部 AI' : p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : 'Agy'}
             </button>
           ))}
         </div>

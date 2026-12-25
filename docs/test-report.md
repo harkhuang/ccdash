@@ -1,7 +1,7 @@
-# CCDash V1.0 测试与验收报告
+# CCDash V1.1 测试与验收报告
 
 - **验证环境**：Ubuntu 24.04 LTS（Linux x86_64，Python 3.12.3，tmux 3.4，Node 24.11.1）+ Windows PowerShell / Windows Terminal
-- **自动化回归总览**：`pytest -v` **12/12 全部通过**（含真实隔离 `tmux -L ccdash-e2e-*` + 3 个真实 PTY 客户端端到端测试）
+- **自动化回归总览**：`pytest -v` **27/27 全部通过**（含真实隔离 `tmux -L ccdash-e2e-*` + 3 个真实 PTY 客户端端到端测试）
 - **生产保护验证**：全程未终止、未向正在运行的真实 Claude / Codex 会话发送任何测试输入，未修改用户默认 tmux 配置。
 
 ## T01–T20 验收矩阵

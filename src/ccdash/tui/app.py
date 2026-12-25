@@ -292,7 +292,7 @@ class CCDashTUI:
             return True
 
         if k == "f":
-            order = [None, "claude", "codex"]
+            order = [None, "claude", "codex", "agy"]
             self.state.provider_filter = order[(order.index(self.state.provider_filter) + 1) % len(order)]
             self.refresh_data(full_history=False)
             self._set_banner(f"AI 筛选: {self.state.provider_filter or '全部'}")

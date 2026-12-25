@@ -82,6 +82,33 @@ CREATE TABLE IF NOT EXISTS session_cache (
     stats_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (provider, session_id)
 );
+
+CREATE TABLE IF NOT EXISTS message_dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    client_request_id TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    text_preview TEXT NOT NULL DEFAULT '',
+    text_hash TEXT NOT NULL DEFAULT '',
+    normalized_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    status_detail TEXT NOT NULL DEFAULT '',
+    target_socket TEXT,
+    target_pane TEXT,
+    target_pid INTEGER,
+    target_proc_start TEXT,
+    pre_user_ordinal INTEGER NOT NULL DEFAULT 0,
+    pre_asst_ordinal INTEGER NOT NULL DEFAULT 0,
+    confirmed_user_msg_id TEXT,
+    confirmed_user_ordinal INTEGER NOT NULL DEFAULT 0,
+    completed_asst_msg_id TEXT,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    delivered_at_ms INTEGER NOT NULL DEFAULT 0,
+    confirmed_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatches_session ON message_dispatches(provider, session_id, created_at_ms DESC);
 """
 
 
@@ -237,6 +264,22 @@ class CCDashDB:
             d["meta"] = {}
         return d
 
+    def get_all_file_states(self, provider: str) -> dict[str, dict[str, Any]]:
+        """批量加载指定 Provider 的全部增量文件索引状态，消除 N+1 查询瓶颈。"""
+        rows = self._get_conn().execute(
+            "SELECT * FROM file_index_state WHERE provider=?",
+            (provider,),
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            d = dict(row)
+            try:
+                d["meta"] = json.loads(d.pop("meta_json") or "{}")
+            except Exception:
+                d["meta"] = {}
+            out[d["source_path"]] = d
+        return out
+
     def upsert_file_state(
         self,
         *,
@@ -334,6 +377,14 @@ class CCDashDB:
                 (provider, session_id),
             )
 
+    def token_events_signature(self, since_ms: int) -> tuple[int, int, int]:
+        """O(log N) 索引统计签名 (count, max_ts, sum_total)，用于热路径跳过重复全量拉取 10K+ token_events。"""
+        row = self._get_conn().execute(
+            "SELECT COUNT(*), COALESCE(MAX(timestamp_ms), 0), COALESCE(SUM(total_tokens), 0) FROM token_events WHERE timestamp_ms >= ?",
+            (since_ms,),
+        ).fetchone()
+        return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
+
     def query_token_events(
         self,
         *,
@@ -421,3 +472,105 @@ class CCDashDB:
                 d["stats"] = {}
             out.append(d)
         return out
+
+    # ── Message Dispatches (Web 双向通信回执与幂等防重) ──────────────────────
+
+    def get_dispatch_by_client_request_id(self, client_request_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM message_dispatches WHERE client_request_id=?",
+            (client_request_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_dispatch(self, dispatch_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM message_dispatches WHERE dispatch_id=?",
+            (dispatch_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_session_dispatches(self, provider: str, session_id: str, limit: int = 12) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute(
+            """
+            SELECT * FROM message_dispatches
+            WHERE provider=? AND session_id=?
+            ORDER BY created_at_ms DESC
+            LIMIT ?
+            """,
+            (provider, session_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_inflight_dispatch(self, provider: str, session_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            """
+            SELECT * FROM message_dispatches
+            WHERE provider=? AND session_id=? AND status IN ('submitting', 'delivered')
+            ORDER BY created_at_ms DESC
+            LIMIT 1
+            """,
+            (provider, session_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def insert_dispatch(self, rec: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO message_dispatches (
+                    dispatch_id, client_request_id, provider, session_id,
+                    text_preview, text_hash, normalized_text,
+                    status, status_detail,
+                    target_socket, target_pane, target_pid, target_proc_start,
+                    pre_user_ordinal, pre_asst_ordinal,
+                    confirmed_user_msg_id, confirmed_user_ordinal, completed_asst_msg_id,
+                    created_at_ms, delivered_at_ms, confirmed_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["dispatch_id"],
+                    rec["client_request_id"],
+                    rec["provider"],
+                    rec["session_id"],
+                    rec.get("text_preview", ""),
+                    rec.get("text_hash", ""),
+                    rec.get("normalized_text", ""),
+                    rec["status"],
+                    rec.get("status_detail", ""),
+                    rec.get("target_socket"),
+                    rec.get("target_pane"),
+                    rec.get("target_pid"),
+                    rec.get("target_proc_start"),
+                    int(rec.get("pre_user_ordinal", 0)),
+                    int(rec.get("pre_asst_ordinal", 0)),
+                    rec.get("confirmed_user_msg_id"),
+                    int(rec.get("confirmed_user_ordinal", 0)),
+                    rec.get("completed_asst_msg_id"),
+                    int(rec.get("created_at_ms", 0)),
+                    int(rec.get("delivered_at_ms", 0)),
+                    int(rec.get("confirmed_at_ms", 0)),
+                    int(rec.get("updated_at_ms", 0)),
+                ),
+            )
+
+    def update_dispatch(self, dispatch_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self.get_dispatch(dispatch_id)
+        allowed = {
+            "status",
+            "status_detail",
+            "confirmed_user_msg_id",
+            "confirmed_user_ordinal",
+            "completed_asst_msg_id",
+            "delivered_at_ms",
+            "confirmed_at_ms",
+            "updated_at_ms",
+        }
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return self.get_dispatch(dispatch_id)
+        sets = ", ".join(f"{c}=?" for c in cols)
+        vals = [fields[c] for c in cols] + [dispatch_id]
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE message_dispatches SET {sets} WHERE dispatch_id=?", vals)
+        return self.get_dispatch(dispatch_id)

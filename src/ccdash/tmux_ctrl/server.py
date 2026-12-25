@@ -160,6 +160,8 @@ class TmuxController:
             sock_env += f" CCDASH_CLAUDE_DIR={shlex.quote(os.environ['CCDASH_CLAUDE_DIR'])}"
         if os.environ.get("CCDASH_CODEX_DIR"):
             sock_env += f" CCDASH_CODEX_DIR={shlex.quote(os.environ['CCDASH_CODEX_DIR'])}"
+        if os.environ.get("CCDASH_AGY_DIR"):
+            sock_env += f" CCDASH_AGY_DIR={shlex.quote(os.environ['CCDASH_AGY_DIR'])}"
 
         # 基础服务器选项（不修改 detach-on-destroy）
         for opt in (
@@ -229,6 +231,7 @@ class TmuxController:
             "CCDASH_DATA_DIR",
             "CCDASH_CLAUDE_DIR",
             "CCDASH_CODEX_DIR",
+            "CCDASH_AGY_DIR",
             "CCDASH_WEB_HOST",
             "CCDASH_WEB_PORT",
             "CCDASH_REFRESH_MS",
@@ -323,3 +326,74 @@ class TmuxController:
 
     def display_message(self, client_tty: str, message: str) -> None:
         self.run(["display-message", "-c", client_tty, message])
+
+    def capture_pane(self, pane_id: str, *, include_ansi: bool = True, lines: int = 40) -> Optional[str]:
+        """抓取指定 pane 当前可见屏幕（含可选 ANSI 颜色序列，用于精确区分 placeholder 与未提交草稿）。"""
+        args = ["capture-pane", "-p", "-t", pane_id]
+        if include_ansi:
+            args.insert(1, "-e")
+        if lines > 0:
+            args.extend(["-S", f"-{lines}"])
+        proc = self.run(args)
+        if proc.returncode != 0:
+            return None
+        return proc.stdout
+
+    def get_pane_runtime_flags(self, pane_id: str) -> Optional[dict[str, object]]:
+        """实时读取单个 pane 的运行标志（是否死亡、是否 copy-mode、光标位置、会话/TTY）。"""
+        fmt = "#{session_name}\t#{pane_id}\t#{pane_tty}\t#{pane_pid}\t#{pane_dead}\t#{pane_in_mode}\t#{alternate_on}\t#{cursor_x}\t#{cursor_y}\t#{pane_current_command}"
+        proc = self.run(["display-message", "-t", pane_id, "-p", fmt])
+        if proc.returncode != 0:
+            return None
+        line = proc.stdout.strip()
+        parts = line.split("\t")
+        if len(parts) < 10:
+            return None
+        try:
+            return {
+                "session_name": parts[0],
+                "pane_id": parts[1],
+                "pane_tty": parts[2],
+                "pane_pid": int(parts[3] or 0),
+                "pane_dead": parts[4] == "1",
+                "pane_in_mode": parts[5] == "1",
+                "alternate_on": parts[6] == "1",
+                "cursor_x": int(parts[7] or 0),
+                "cursor_y": int(parts[8] or 0),
+                "pane_current_command": parts[9],
+            }
+        except ValueError:
+            return None
+
+    def paste_text_to_pane(self, pane_id: str, text: str, buffer_name: str) -> tuple[bool, str]:
+        """使用独立命名 buffer + bracketed paste (-p) 安全投递文本，不经 shell 转义，天然支持中文/多行/代码/特殊字符。"""
+        cmd_load = self._base_cmd() + ["load-buffer", "-b", buffer_name, "-"]
+        try:
+            proc_load = subprocess.run(
+                cmd_load,
+                input=text,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+        except Exception as exc:
+            return False, f"tmux load-buffer 异常: {exc}"
+        if proc_load.returncode != 0:
+            err = (proc_load.stderr or proc_load.stdout or f"rc={proc_load.returncode}").strip()
+            return False, f"tmux load-buffer 失败: {err}"
+
+        proc_paste = self.run(["paste-buffer", "-d", "-p", "-b", buffer_name, "-t", pane_id])
+        if proc_paste.returncode != 0:
+            # 失败时清理临时 buffer，避免残留
+            self.run(["delete-buffer", "-b", buffer_name])
+            err = (proc_paste.stderr or proc_paste.stdout or f"rc={proc_paste.returncode}").strip()
+            return False, f"tmux paste-buffer 失败: {err}"
+        return True, "ok"
+
+    def send_key_to_pane(self, pane_id: str, key: str) -> tuple[bool, str]:
+        """向指定 pane 发送单个控制键（如 Enter / Escape）。"""
+        proc = self.run(["send-keys", "-t", pane_id, key])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+            return False, f"tmux send-keys {key} 失败: {err}"
+        return True, "ok"

@@ -80,6 +80,8 @@ def _read_interesting_fds(pid: int, proc_root: Path) -> tuple[Optional[str], lis
             "thread-writer-locks" in target
             or target.endswith(".jsonl")
             or ("/.claude/" in target and target.endswith(".json"))
+            or ("/antigravity-cli/presence/" in target and target.endswith(".lock"))
+            or ("/antigravity-cli/conversations/" in target and target.endswith(".db"))
         ):
             targets.append(target)
     return tty, targets
@@ -119,9 +121,10 @@ def scan_user_processes(proc_root: Path = Path("/proc"), uid: Optional[int] = No
         if not cmdline:
             continue
         cwd = _read_cwd(pid, proc_root)
-        # 仅为潜在的 claude / codex 进程读取 fd，降低 /proc 扫描开销
+        # 仅为潜在的 claude / codex / agy 进程读取 fd，降低 /proc 扫描开销
         low = cmdline.lower()
-        if "claude" in low or "codex" in low:
+        exe = os.path.basename(argv[0]).lower() if argv else ""
+        if "claude" in low or "codex" in low or exe in ("agy", "agy.exe") or "antigravity" in low:
             tty, fds = _read_interesting_fds(pid, proc_root)
         else:
             tty, fds = None, []

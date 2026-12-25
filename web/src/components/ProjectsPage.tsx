@@ -79,6 +79,7 @@ export const ProjectsPage: React.FC<Props> = ({
                   <span className="text-slate-400">会话 {p.total_sessions} (在线 {p.online_sessions})</span>
                   <span className="text-cyan-300">Claude {p.claude_sessions}</span>
                   <span className="text-emerald-300">Codex {p.codex_sessions}</span>
+                  <span className="text-violet-300">Agy {p.agy_sessions ?? 0}</span>
                   {p.unread_count > 0 && <span className="font-semibold text-orange-400">未读 {p.unread_count}</span>}
                 </div>
               </button>

@@ -51,6 +51,7 @@ export const DiagnosticsPage: React.FC = () => {
           <div className="flex justify-between"><span>Claude 活跃进程</span><span className="font-mono">{d.os_claude_procs}</span></div>
           <div className="flex justify-between"><span>Codex 交互进程</span><span className="font-mono">{d.os_codex_interactive_procs}</span></div>
           <div className="flex justify-between text-slate-500"><span>Codex 守护进程（已过滤）</span><span className="font-mono">{d.os_codex_daemon_procs_ignored}</span></div>
+          <div className="flex justify-between"><span>Agy 交互进程</span><span className="font-mono">{d.os_agy_procs ?? 0}</span></div>
           <div className="flex justify-between"><span>在线会话 / 可跳 / 待关联</span><span className="font-mono">{d.online_sessions} / {d.jumpable_sessions} / {d.unlinked_processes}</span></div>
         </div>
 
@@ -109,7 +110,7 @@ export const DiagnosticsPage: React.FC = () => {
               ))}
               {report.online_details.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">当前无运行中的 Claude / Codex 进程</td>
+                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">当前无运行中的 Claude / Codex / Agy 进程</td>
                 </tr>
               )}
             </tbody>

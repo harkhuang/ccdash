@@ -1,7 +1,7 @@
-"""受管原始 AI 会话启动器：`ccdash start claude [args...]` / `ccdash start codex [args...]`。
+"""受管原始 AI 会话启动器：`ccdash start claude|codex|agy [args...]`。
 
 特性：
-- 在专用 `tmux -L ccdash` 中启动原生 claude 或 codex，完整保留参数、当前工作目录和终端环境。
+- 在专用 `tmux -L ccdash` 中启动原生 claude、codex 或 agy（AGY 不提供任何危险权限跳过入口），完整保留参数、当前工作目录和终端环境。
 - 不修改 tmux 的 `detach-on-destroy`；AI 正常退出后按原生 shell 行为回到交互 shell。
 - 自动记录托管登记信息，便于 CCDash 精准关联并启用绿色 [进入] 按钮。
 """
@@ -41,8 +41,8 @@ def start_managed_session(
 
     返回 (tmux_session_name, pane_id)。当 detach=False 时直接 attach/switch 进入交互会话。
     """
-    if provider not in ("claude", "codex"):
-        raise ValueError(f"不支持的 Provider: {provider}（仅支持 claude 或 codex）")
+    if provider not in ("claude", "codex", "agy"):
+        raise ValueError(f"不支持的 Provider: {provider}（仅支持 claude、codex 或 agy）")
 
     work_dir = os.path.abspath(cwd or os.getcwd())
     binary = binary_override or shutil.which(provider)
@@ -53,13 +53,16 @@ def start_managed_session(
     config.ensure_dirs()
 
     proj = _sanitize_session_token(os.path.basename(work_dir.rstrip("/\\")) or "root")
-    prefix = "cc" if provider == "claude" else "cx"
+    prefix = {"claude": "cc", "codex": "cx", "agy": "ag"}[provider]
     ts_suffix = time.strftime("%H%M%S") + f"-{os.getpid() % 1000:03d}"
     sess_name = session_name_override or f"{prefix}-{proj}-{ts_suffix}"
 
-    # 构建原生命令：执行完 AI 后回落到用户默认登录 shell，保留原始退出体验
+    # 构建原生命令：AGY 不再提供任何危险权限跳过入口；即使调用方显式传入 --dangerously-skip-permissions 也会被移除。执行完 AI 后回落到用户默认登录 shell
     shell_bin = os.environ.get("SHELL") or "/bin/bash"
-    cmd_argv = [binary] + list(extra_args)
+    effective_args = list(extra_args)
+    if provider == "agy":
+        effective_args = [a for a in effective_args if a != "--dangerously-skip-permissions"]
+    cmd_argv = [binary] + effective_args
     quoted_cmd = " ".join(shlex.quote(a) for a in cmd_argv)
     inner_cmd = f"{quoted_cmd}; exec {shlex.quote(shell_bin)} -l"
 

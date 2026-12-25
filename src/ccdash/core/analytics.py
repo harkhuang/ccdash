@@ -16,21 +16,35 @@ def local_day_start_ms(now_ts: Optional[float] = None) -> int:
     return int(start.timestamp() * 1000)
 
 
-def build_overview_and_trends(
+# 按 (db_id, since_ms, provider, project_key, token_events_sig, five_min_bucket) 缓存聚合结果，避免空闲刷新重复扫万行 token_events
+_ANALYTICS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def _aggregate_events_cached(
     db: CCDashDB,
-    sessions: list[Session],
     *,
-    project_key: Optional[str] = None,
-    provider: Optional[str] = None,
-    now_ts: Optional[float] = None,
+    seven_days_start_dt: datetime,
+    seven_days_start_ms: int,
+    today_start_ms: int,
+    five_min_ago_ms: int,
+    provider: Optional[str],
+    project_key: Optional[str],
 ) -> dict[str, Any]:
-    now_s = now_ts if now_ts is not None else time.time()
-    now_dt = datetime.fromtimestamp(now_s)
-    today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_start_ms = int(today_start_dt.timestamp() * 1000)
-    seven_days_start_dt = today_start_dt - timedelta(days=6)
-    seven_days_start_ms = int(seven_days_start_dt.timestamp() * 1000)
-    five_min_ago_ms = int((now_s - 300) * 1000)
+    sig = db.token_events_signature(seven_days_start_ms)
+    # 5 分钟滑窗按 15 秒粒度分桶缓存
+    five_min_bucket = five_min_ago_ms // 15_000
+    cache_key = (
+        str(db.db_path),
+        seven_days_start_ms,
+        today_start_ms,
+        provider or "",
+        project_key or "",
+        sig,
+        five_min_bucket,
+    )
+    cached = _ANALYTICS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     events = db.query_token_events(
         since_ms=seven_days_start_ms,
@@ -38,19 +52,18 @@ def build_overview_and_trends(
         project_key=project_key,
     )
 
-    # 今日逐小时桶 (00..23)
     hourly: list[dict[str, Any]] = [
         {
             "hour": f"{h:02d}:00",
             "claude_tokens": 0,
             "codex_tokens": 0,
+            "agy_tokens": 0,
             "total_tokens": 0,
             "requests": 0,
         }
         for h in range(24)
     ]
 
-    # 近七日桶
     daily_keys: list[str] = []
     daily_map: dict[str, dict[str, Any]] = {}
     for d in range(7):
@@ -61,6 +74,7 @@ def build_overview_and_trends(
             "label": day_str[5:],
             "claude_tokens": 0,
             "codex_tokens": 0,
+            "agy_tokens": 0,
             "total_tokens": 0,
             "requests": 0,
         }
@@ -96,6 +110,8 @@ def build_overview_and_trends(
                 b["claude_tokens"] += tot
             elif prov == Provider.CODEX.value:
                 b["codex_tokens"] += tot
+            elif prov == Provider.AGY.value:
+                b["agy_tokens"] += tot
 
         if ts_ms >= today_start_ms:
             today_tokens += tot
@@ -111,6 +127,8 @@ def build_overview_and_trends(
                 hb["claude_tokens"] += tot
             elif prov == Provider.CODEX.value:
                 hb["codex_tokens"] += tot
+            elif prov == Provider.AGY.value:
+                hb["agy_tokens"] += tot
 
             sk = (prov, str(ev["session_id"]))
             sb = today_by_session.setdefault(
@@ -151,6 +169,64 @@ def build_overview_and_trends(
         mb["cache_write_tokens"] += cw
         mb["total_tokens"] += tot
 
+    res = {
+        "hourly": hourly,
+        "daily_7d": [daily_map[k] for k in daily_keys],
+        "by_model": sorted(by_model.values(), key=lambda x: -x["total_tokens"]),
+        "today_by_session": today_by_session,
+        "recent5m_by_session": recent5m_by_session,
+        "today_tokens": today_tokens,
+        "today_input": today_input,
+        "today_output": today_output,
+        "today_cache_read": today_cache_read,
+        "today_cache_write": today_cache_write,
+        "today_requests": today_requests,
+        "recent_5m_tokens": recent_5m_tokens,
+    }
+    if len(_ANALYTICS_CACHE) > 64:
+        _ANALYTICS_CACHE.clear()
+    _ANALYTICS_CACHE[cache_key] = res
+    return res
+
+
+def build_overview_and_trends(
+    db: CCDashDB,
+    sessions: list[Session],
+    *,
+    project_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    now_s = now_ts if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(now_s)
+    today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start_ms = int(today_start_dt.timestamp() * 1000)
+    seven_days_start_dt = today_start_dt - timedelta(days=6)
+    seven_days_start_ms = int(seven_days_start_dt.timestamp() * 1000)
+    five_min_ago_ms = int((now_s - 300) * 1000)
+
+    agg = _aggregate_events_cached(
+        db,
+        seven_days_start_dt=seven_days_start_dt,
+        seven_days_start_ms=seven_days_start_ms,
+        today_start_ms=today_start_ms,
+        five_min_ago_ms=five_min_ago_ms,
+        provider=provider,
+        project_key=project_key,
+    )
+    hourly = agg["hourly"]
+    daily_7d = agg["daily_7d"]
+    by_model_list = agg["by_model"]
+    today_by_session = agg["today_by_session"]
+    recent5m_by_session = agg["recent5m_by_session"]
+    today_tokens = agg["today_tokens"]
+    today_input = agg["today_input"]
+    today_output = agg["today_output"]
+    today_cache_read = agg["today_cache_read"]
+    today_cache_write = agg["today_cache_write"]
+    today_requests = agg["today_requests"]
+    recent_5m_tokens = agg["recent_5m_tokens"]
+
     # 计算缓存命中率（分母仅包含有输入数据的事件；若无数据则为 None）
     cache_denom = today_input + today_cache_read + today_cache_write
     cache_hit_pct: Optional[float] = (
@@ -179,6 +255,7 @@ def build_overview_and_trends(
 
     claude_count = sum(1 for s in filtered_sessions if s.provider == Provider.CLAUDE.value)
     codex_count = sum(1 for s in filtered_sessions if s.provider == Provider.CODEX.value)
+    agy_count = sum(1 for s in filtered_sessions if s.provider == Provider.AGY.value)
     online_count = sum(1 for s in filtered_sessions if s.is_online)
     working_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WORKING)
     waiting_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WAITING)
@@ -199,6 +276,7 @@ def build_overview_and_trends(
             "recent_5m_tokens": recent_5m_tokens,
             "claude_sessions": claude_count,
             "codex_sessions": codex_count,
+            "agy_sessions": agy_count,
             "online_sessions": online_count,
             "working_count": working_count,
             "waiting_count": waiting_count,
@@ -209,13 +287,14 @@ def build_overview_and_trends(
             "max_context_tokens": max_ctx_tokens or None,
         },
         "hourly": hourly,
-        "daily_7d": [daily_map[k] for k in daily_keys],
-        "by_model": sorted(by_model.values(), key=lambda x: -x["total_tokens"]),
+        "daily_7d": daily_7d,
+        "by_model": by_model_list,
         "today_by_session": today_by_session,
         "recent5m_by_session": recent5m_by_session,
         "accounting_notes": {
             "claude": "Claude Code 从 ~/.claude/projects/*/*.jsonl 的 assistant.message.usage 读取，按 message.id 去重累加，防止流式多行重复统计。total = input + output + cache_read + cache_write。",
             "codex": "Codex CLI 优先从 rollout JSONL 的 token_usage_record 按 response_id 去重读取单次 usage（其中 input_tokens 已含 cached_input_tokens）；旧格式回退至 event_msg:token_count 累计差值；已清理 rollout 的历史会话取 state_5.sqlite 的 tokens_used（明细标不可用）。",
+            "agy": "Antigravity CLI (agy) 从 ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl 的 PLANNER_RESPONSE 按 step_index 去重累加，total = input + cache_read + output。",
         },
     }
 
@@ -240,6 +319,8 @@ def aggregate_projects(sessions: list[Session]) -> list[Project]:
             p.claude_sessions += 1
         elif s.provider == Provider.CODEX.value:
             p.codex_sessions += 1
+        elif s.provider == Provider.AGY.value:
+            p.agy_sessions += 1
         if s.status == RuntimeStatus.WORKING:
             p.working_count += 1
         elif s.status == RuntimeStatus.WAITING:

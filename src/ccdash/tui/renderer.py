@@ -235,7 +235,7 @@ class RenderState:
     fold_expanded: bool = False
     show_all_history: bool = False
     trend_mode: str = "hourly"  # "hourly" | "daily"
-    provider_filter: Optional[str] = None  # None | "claude" | "codex"
+    provider_filter: Optional[str] = None  # None | "claude" | "codex" | "agy"
     sort_mode: str = "default"  # "default" | "tokens" | "recent"
     search_mode: bool = False
     search_query: str = ""
@@ -311,7 +311,7 @@ class TUIRenderer:
         ctx_s = f"{ov['max_context_pct']}%" if ov.get("max_context_pct") is not None else "不可用"
         lb1.put(f" 今日Token:{fmt_tokens(ov.get('today_tokens', 0))} ", style=FG_CYAN + BOLD)
         lb1.put(f" 请求:{ov.get('today_requests', 0)} ", style=FG_TEXT)
-        lb1.put(f" Claude:{ov.get('claude_sessions', 0)} Codex:{ov.get('codex_sessions', 0)} ", style=FG_MUTED)
+        lb1.put(f" Claude:{ov.get('claude_sessions', 0)} Codex:{ov.get('codex_sessions', 0)} Agy:{ov.get('agy_sessions', 0)} ", style=FG_MUTED)
         lb1.put(f" 工作:{ov.get('working_count', 0)} ", style=FG_GREEN + BOLD)
         lb1.put(f" 等待:{ov.get('waiting_count', 0)} ", style=FG_YELLOW + BOLD)
         lb1.put(f" 未读:{ov.get('unread_count', 0)} ", style=FG_ORANGE + BOLD)
@@ -391,12 +391,15 @@ class TUIRenderer:
             lb_msg.put(" 提示：单击[进入]直达原终端 | 单击正文/未读看消息 | 双击正文直达 | F12 独立返回看板", style=FG_SUBTLE)
         lines.append(lb_msg.finish())
 
-        # 最底行：快捷键提示
+        # 最底行：快捷键提示（窄屏优先保留核心导航与 F12/Q 逃生键）
         lb_foot = _LineBuilder(h - 1, w, state.page, hitmap, bg=BG_HEADER)
-        lb_foot.put(
-            " J:进入  N:下一等待  R:阅读  M:已读  Enter:详情  Tab:切区  /:搜索  s:排序  f:筛选  t:趋势  F12:回看板  Esc:返回  Q:退出 ",
-            style=FG_MUTED,
-        )
+        if w < 96:
+            lb_foot.put(" J:进入 R:阅读 M:已读 F12:回看板 Esc:返回 /:搜 Q:退 ", style=FG_MUTED)
+        else:
+            lb_foot.put(
+                " J:进入  N:下一等待  R:阅读  M:已读  Enter:详情  Tab:切区  /:搜索  s:排序  f:筛选  t:趋势  F12:回看板  Esc:返回  Q:退出 ",
+                style=FG_MUTED,
+            )
         lines.append(lb_foot.finish())
 
         frame = "\x1b[H" + "\r\n".join(lines)
@@ -500,7 +503,7 @@ class TUIRenderer:
 
         if not vis_sessions and y < start_y + proj_max + sess_h:
             lb_empty = _LineBuilder(y, w, "home", hitmap, bg=BG_BASE)
-            lb_empty.put("   暂无匹配的活跃会话（按 / 搜索或执行 ccdash start claude / codex 启动）", style=FG_SUBTLE)
+            lb_empty.put("   暂无匹配的活跃会话（按 / 搜索或执行 ccdash start claude / codex / agy 启动）", style=FG_SUBTLE)
             lines.append(lb_empty.finish())
             y += 1
 
@@ -557,8 +560,12 @@ class TUIRenderer:
         lb.put(" ", style=FG_SUBTLE)
 
         # 列3：AI 类型（固定 6 宽）
-        prov_lbl = "Claude" if s.provider == "claude" else "Codex "
-        prov_st = FG_CYAN if s.provider == "claude" else FG_GREEN
+        if s.provider == "claude":
+            prov_lbl, prov_st = "Claude", FG_CYAN
+        elif s.provider == "codex":
+            prov_lbl, prov_st = "Codex ", FG_GREEN
+        else:
+            prov_lbl, prov_st = "Agy   ", FG_INDIGO
         lb.put(prov_lbl, style=prov_st)
         lb.put(" ", style=FG_SUBTLE)
 
@@ -648,7 +655,7 @@ class TUIRenderer:
             hit_kind="trend_toggle",
             target_key="trend_toggle",
         )
-        lb_h.put("  █ Claude  ▓ Codex", style=FG_SUBTLE)
+        lb_h.put("  █ Claude  ▓ Codex  ▒ Agy", style=FG_SUBTLE)
         lines.append(lb_h.finish())
         y += 1
 
@@ -666,7 +673,15 @@ class TUIRenderer:
             for b in buckets:
                 v = b.get("total_tokens", 0)
                 idx = int(round((v / max_v) * 8)) if max_v > 0 and v > 0 else 0
-                st = FG_CYAN if b.get("claude_tokens", 0) >= b.get("codex_tokens", 0) else FG_GREEN
+                ct = b.get("claude_tokens", 0)
+                xt = b.get("codex_tokens", 0)
+                at = b.get("agy_tokens", 0)
+                if at >= ct and at >= xt and at > 0:
+                    st = FG_INDIGO
+                elif ct >= xt:
+                    st = FG_CYAN
+                else:
+                    st = FG_GREEN
                 lb_c.put(blocks[idx] * (2 if state.trend_mode == "hourly" else 4), style=st)
                 if state.trend_mode == "daily":
                     lb_c.put(" ", style=FG_SUBTLE)
@@ -968,8 +983,8 @@ class TUIRenderer:
         disc = doctor_report.get("discovery") or {}
         tm = doctor_report.get("tmux") or {}
         summary_lines = [
-            f"  OS 进程: Claude={disc.get('os_claude_procs', 0)}  Codex交互={disc.get('os_codex_interactive_procs', 0)}  Codex守护(已过滤)={disc.get('os_codex_daemon_procs_ignored', 0)}",
-            f"  发现会话: 总计={disc.get('total_discovered_sessions', 0)} (Claude={disc.get('claude_sessions', 0)}, Codex={disc.get('codex_sessions', 0)})  在线={disc.get('online_sessions', 0)}  可跳={disc.get('jumpable_sessions', 0)}  待关联={disc.get('unlinked_processes', 0)}",
+            f"  OS 进程: Claude={disc.get('os_claude_procs', 0)}  Codex交互={disc.get('os_codex_interactive_procs', 0)}  Codex守护(已过滤)={disc.get('os_codex_daemon_procs_ignored', 0)}  Agy={disc.get('os_agy_procs', 0)}",
+            f"  发现会话: 总计={disc.get('total_discovered_sessions', 0)} (Claude={disc.get('claude_sessions', 0)}, Codex={disc.get('codex_sessions', 0)}, Agy={disc.get('agy_sessions', 0)})  在线={disc.get('online_sessions', 0)}  可跳={disc.get('jumpable_sessions', 0)}  待关联={disc.get('unlinked_processes', 0)}",
             f"  tmux({tm.get('socket', '-')}): 运行={tm.get('server_running')}  DASH存在={tm.get('desk_exists')}  Panes={tm.get('pane_count', 0)}  Clients={tm.get('client_count', 0)}",
         ]
         for ln in summary_lines:

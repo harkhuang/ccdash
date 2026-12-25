@@ -65,17 +65,19 @@ export const UnreadBadge: React.FC<{ unread: boolean; onClick?: () => void }> = 
   )
 }
 
+const PROVIDER_STYLE: Record<Provider, { label: string; cls: string }> = {
+  claude: { label: 'Claude', cls: 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300' },
+  codex: { label: 'Codex', cls: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' },
+  agy: { label: 'Agy', cls: 'border-violet-500/35 bg-violet-500/15 text-violet-300' },
+}
+
 export const ProviderBadge: React.FC<{ provider: Provider }> = ({ provider }) => {
-  const isClaude = provider === 'claude'
+  const cfg = PROVIDER_STYLE[provider] ?? PROVIDER_STYLE.agy
   return (
     <span
-      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
-        isClaude
-          ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-      }`}
+      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${cfg.cls}`}
     >
-      {isClaude ? 'Claude' : 'Codex'}
+      {cfg.label}
     </span>
   )
 }
@@ -146,7 +148,9 @@ export const CopyCommandBar: React.FC<{ command: string; label?: string; note?: 
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#0b101b] px-3 py-2 text-xs">
       <div className="min-w-0 flex-1">
         <div className="text-[11px] text-slate-400">{label}{note ? ` · ${note}` : ''}</div>
-        <code className="block truncate font-mono text-emerald-300">{command}</code>
+        <div className="max-w-full overflow-x-auto">
+          <code className="block whitespace-nowrap font-mono text-emerald-300">{command}</code>
+        </div>
       </div>
       <button
         type="button"

@@ -1,27 +1,110 @@
-import type { BootstrapPayload, DoctorReport, MessageItem, Session } from './types'
+import type {
+  BootstrapPayload,
+  DoctorReport,
+  MessageDispatch,
+  MessageItem,
+  SendCapability,
+  Session,
+} from './types'
+
+let cachedWriteToken = ''
+
+function readWriteTokenFromDocument(): string {
+  if (typeof document === 'undefined') return ''
+  const meta = document.querySelector('meta[name="ccdash-write-token"]')
+  const content = meta?.getAttribute('content')
+  return content || ''
+}
+
+const initialMetaToken = readWriteTokenFromDocument()
+if (initialMetaToken) cachedWriteToken = initialMetaToken
+
+export function setWriteToken(token: string | undefined | null): void {
+  if (token) cachedWriteToken = token
+}
+
+export function getWriteToken(): string {
+  return cachedWriteToken
+}
 
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
   const res = await fetch('/api/bootstrap')
   if (!res.ok) throw new Error(`加载总览失败 (${res.status})`)
-  return res.json()
+  const data: BootstrapPayload = await res.json()
+  if (data.write_token) setWriteToken(data.write_token)
+  const metaToken = readWriteTokenFromDocument()
+  if (metaToken) setWriteToken(metaToken)
+  return data
 }
 
 export async function fetchMessages(
   provider: string,
   sessionId: string,
-  limit = 200
+  limit = 200,
+  beforeOrdinal?: number
 ): Promise<{
   provider: string
   session_id: string
   session: Session | null
   messages: MessageItem[]
   meta: { has_more?: boolean; status?: string; status_reason?: string; backend?: string }
+  dispatches?: MessageDispatch[]
+  send_capability?: SendCapability | null
 }> {
+  const q = new URLSearchParams({ limit: String(limit) })
+  if (beforeOrdinal !== undefined) {
+    q.set('before_ordinal', String(beforeOrdinal))
+  }
   const res = await fetch(
-    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/messages?limit=${limit}`
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/messages?${q.toString()}`
   )
   if (!res.ok) throw new Error(`加载消息失败 (${res.status})`)
   return res.json()
+}
+
+export async function sendSessionMessage(
+  provider: string,
+  sessionId: string,
+  payload: { text: string; client_request_id: string; write_token?: string }
+): Promise<{
+  ok: boolean
+  idempotent?: boolean
+  code?: string
+  detail?: string
+  dispatch?: MessageDispatch
+  send_capability?: SendCapability
+  httpStatus: number
+}> {
+  const token = payload.write_token || cachedWriteToken
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/send`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CCDash-Token': token,
+      },
+      body: JSON.stringify({
+        text: payload.text,
+        client_request_id: payload.client_request_id,
+      }),
+    }
+  )
+  let body: Record<string, unknown> = {}
+  try {
+    body = await res.json()
+  } catch {
+    body = { ok: false, detail: `HTTP ${res.status}` }
+  }
+  return {
+    ok: Boolean(body.ok && res.ok),
+    idempotent: Boolean(body.idempotent),
+    code: typeof body.code === 'string' ? body.code : undefined,
+    detail: typeof body.detail === 'string' ? body.detail : undefined,
+    dispatch: body.dispatch as MessageDispatch | undefined,
+    send_capability: body.send_capability as SendCapability | undefined,
+    httpStatus: res.status,
+  }
 }
 
 export async function markSessionRead(
@@ -33,7 +116,10 @@ export async function markSessionRead(
     `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/read`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(cachedWriteToken ? { 'X-CCDash-Token': cachedWriteToken } : {}),
+      },
       body: JSON.stringify({
         message_id: payload.message_id ?? null,
         timestamp_ms: payload.timestamp_ms ?? 0,

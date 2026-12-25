@@ -1,4 +1,4 @@
-export type Provider = 'claude' | 'codex'
+export type Provider = 'claude' | 'codex' | 'agy'
 export type RuntimeStatus = 'working' | 'waiting' | 'idle' | 'closed' | 'unknown'
 export type NavPage =
   | 'overview'
@@ -60,6 +60,52 @@ export interface EntryCommand {
   note: string
 }
 
+export interface SendChecks {
+  session_located: boolean
+  input_ready: boolean
+  has_uncommitted_draft: boolean
+  has_interactive_prompt: boolean
+}
+
+export interface SendCapability {
+  can_send: boolean
+  code: string
+  reason: string
+  checks: SendChecks
+  transport: 'tmux_bracketed_paste' | 'none'
+  official_api_note?: string
+}
+
+export type DispatchStatus =
+  | 'submitting'
+  | 'delivered'
+  | 'confirmed_received'
+  | 'working'
+  | 'completed'
+  | 'timeout_unknown'
+  | 'failed'
+
+export interface MessageDispatch {
+  dispatch_id: string
+  client_request_id: string
+  provider: string
+  session_id: string
+  text_preview: string
+  text_hash: string
+  status: DispatchStatus
+  status_detail: string
+  target_socket: string | null
+  target_pane: string | null
+  target_pid: number | null
+  confirmed_user_msg_id: string | null
+  confirmed_user_ordinal: number
+  completed_asst_msg_id: string | null
+  created_at_ms: number
+  delivered_at_ms: number
+  confirmed_at_ms: number
+  updated_at_ms: number
+}
+
 export interface ReadState {
   provider: string
   session_id: string
@@ -115,6 +161,7 @@ export interface Session {
   needs_attention_reason: string
   what_happened_while_away: string
   entry: EntryCommand
+  send_capability?: SendCapability
 }
 
 export interface Project {
@@ -126,6 +173,7 @@ export interface Project {
   online_sessions: number
   claude_sessions: number
   codex_sessions: number
+  agy_sessions: number
   working_count: number
   waiting_count: number
   unread_count: number
@@ -148,6 +196,7 @@ export interface OverviewStats {
   recent_5m_tokens: number
   claude_sessions: number
   codex_sessions: number
+  agy_sessions: number
   online_sessions: number
   working_count: number
   waiting_count: number
@@ -164,6 +213,7 @@ export interface TrendBucket {
   label?: string
   claude_tokens: number
   codex_tokens: number
+  agy_tokens: number
   total_tokens: number
   requests: number
 }
@@ -204,11 +254,12 @@ export interface MessageItem {
 export interface BootstrapPayload {
   version: string
   host?: string
+  write_token?: string
   overview: OverviewStats
   hourly: TrendBucket[]
   daily_7d: TrendBucket[]
   by_model: ModelUsageRow[]
-  accounting_notes: { claude: string; codex: string }
+  accounting_notes: { claude: string; codex: string; agy?: string }
   projects: Project[]
   sessions: Session[]
   home_session_keys: string[]

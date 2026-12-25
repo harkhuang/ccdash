@@ -1,0 +1,565 @@
+/* CCDash Messages 阅读中心专属样式 — 承接 reference/style.css 与 CCDash-Reader.html 的视觉层级与色板 */
+/* 仅作用域在 .ccr-shell / .ccr-dialog 下，不污染 Overview/Projects/Sessions/Inbox/Usage/Diagnostics */
+
+.ccr-shell {
+  --ccr-bg: #0c1014;
+  --ccr-panel: #10151a;
+  --ccr-top: #11161b;
+  --ccr-line: #283139;
+  --ccr-fg: #e1e8ed;
+  --ccr-sub: #9baab7;
+  --ccr-soft: #8495a5;
+  --ccr-mint: #58e1c3;
+  --ccr-orange: #ffba64;
+  --ccr-green: #83dc94;
+  --ccr-wait-bg: #44391d;
+  --ccr-wait-fg: #ffe37f;
+  --ccr-mono: 'Cascadia Mono', Consolas, 'SFMono-Regular', 'Liberation Mono', 'Microsoft YaHei', monospace;
+  --ccr-ui: system-ui, 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  background: var(--ccr-bg);
+  color: var(--ccr-fg);
+  font-family: var(--ccr-ui);
+}
+
+.ccr-mono {
+  font-family: var(--ccr-mono);
+}
+
+/* 两栏主布局：左栏固定 clamp(248px, 24vw, 320px)，右栏占满剩余宽度 (>=72% @ 900px, >=76% @ 1200px, >=77% @ 1440px) */
+.ccr-workspace {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  background: var(--ccr-bg);
+}
+
+.ccr-aside {
+  display: flex;
+  flex-direction: column;
+  width: clamp(248px, 24vw, 320px);
+  flex: none;
+  background: var(--ccr-panel);
+  border-right: 1px solid var(--ccr-line);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ccr-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  background: var(--ccr-bg);
+}
+
+/* 左栏会话条目 */
+.ccr-session {
+  width: 100%;
+  display: block;
+  text-align: left;
+  border-bottom: 1px solid #222b33;
+  border-left: 3px solid transparent;
+  padding: 13px 15px 12px;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.ccr-session:hover {
+  background: #161f27;
+}
+
+.ccr-session.is-active,
+.ccr-session.is-active:hover {
+  background: #112928;
+  border-left-color: var(--ccr-mint);
+}
+
+.ccr-session.is-active .ccr-proj-name {
+  color: var(--ccr-mint);
+}
+
+/* 状态与未读独立标签 */
+.ccr-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 3px;
+  flex: none;
+}
+
+.ccr-tag-unread {
+  background: #3a2b1a;
+  color: var(--ccr-orange);
+}
+
+.ccr-tag-read {
+  background: transparent;
+  color: #6b7d8c;
+  font-weight: 500;
+  padding: 0 3px;
+}
+
+.ccr-tag-working {
+  background: #183725;
+  color: var(--ccr-green);
+}
+
+.ccr-tag-waiting {
+  background: var(--ccr-wait-bg);
+  color: var(--ccr-wait-fg);
+}
+
+.ccr-tag-idle {
+  background: #1c252d;
+  color: #8ea0ae;
+  font-weight: 500;
+}
+
+.ccr-tag-closed {
+  background: #181f26;
+  color: #6f808e;
+  font-weight: 500;
+}
+
+.ccr-tag-unknown {
+  background: #2f2338;
+  color: #d6b6f6;
+}
+
+.ccr-provider {
+  font-family: var(--ccr-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid #2a3640;
+  color: #9bb1c2;
+  background: #141c23;
+  flex: none;
+}
+
+.ccr-provider-claude {
+  color: #f0a183;
+  border-color: #46322b;
+  background: #1d1614;
+}
+
+.ccr-provider-codex {
+  color: #79d2bf;
+  border-color: #24453f;
+  background: #11211f;
+}
+
+.ccr-provider-agy {
+  color: #c4b5fd;
+  border-color: #3f3160;
+  background: #1b1629;
+}
+
+/* 右栏头部（严格两行） */
+.ccr-topic {
+  padding: 12px 24px 11px;
+  background: #0f1419;
+  border-bottom: 1px solid var(--ccr-line);
+  flex-shrink: 0;
+}
+
+.ccr-txtbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--ccr-sub);
+  border: 1px solid #303b45;
+  border-radius: 5px;
+  padding: 4px 10px;
+  font-size: 13px;
+  white-space: nowrap;
+  transition: background-color 100ms ease-out, color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.ccr-txtbtn:hover:not(:disabled) {
+  background: #202c34;
+  color: #ffffff;
+  border-color: #41515e;
+}
+
+.ccr-txtbtn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.ccr-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--ccr-mint);
+  color: #072a23;
+  font-weight: 650;
+  font-size: 13.5px;
+  border-radius: 5px;
+  padding: 6px 14px;
+  white-space: nowrap;
+  transition: background-color 100ms ease-out;
+}
+
+.ccr-primary:hover:not(:disabled) {
+  background: #8af9d8;
+}
+
+.ccr-primary:disabled {
+  background: #283b3c;
+  color: #9fc7c0;
+  cursor: default;
+}
+
+.ccr-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: #22c55e;
+  color: #03210f;
+  font-weight: 700;
+  font-size: 13.5px;
+  border-radius: 5px;
+  padding: 6px 15px;
+  white-space: nowrap;
+  transition: background-color 100ms ease-out;
+}
+
+.ccr-send-btn:hover:not(:disabled) {
+  background: #4ade80;
+}
+
+.ccr-send-btn:disabled {
+  background: #1c3a29;
+  color: #7ca78c;
+  cursor: default;
+}
+
+.ccr-tag-replyable {
+  background: #143322;
+  color: #6ee7a0;
+  border: 1px solid #24573a;
+}
+
+.ccr-dispatch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 5px;
+  border: 1px solid #2a3944;
+  background: #121a21;
+  font-size: 12.5px;
+}
+
+.ccr-dispatch-bar.is-warn {
+  border-color: #614823;
+  background: #221b12;
+  color: #ffcf87;
+}
+
+.ccr-dispatch-bar.is-error {
+  border-color: #6b2b33;
+  background: #241316;
+  color: #fca5a5;
+}
+
+.ccr-dispatch-bar.is-ok {
+  border-color: #24573a;
+  background: #11241a;
+  color: #a7f3c5;
+}
+
+/* 阅读流区域 — 严格遵循 .conversation / .stream / .msg.user / .answer / .gate */
+.ccr-conversation {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+  scrollbar-width: thin;
+  scrollbar-color: #384854 transparent;
+}
+
+.ccr-stream {
+  padding: 18px 28px 18px;
+  max-width: 956px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.ccr-history {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.ccr-history::before,
+.ccr-history::after {
+  content: '';
+  height: 1px;
+  background: var(--ccr-line);
+  flex: 1;
+}
+
+.ccr-msg {
+  margin: 0 0 22px;
+  min-width: 0;
+}
+
+.ccr-msg.user {
+  border-left: 2px solid #608dba;
+  padding: 11px 15px 12px;
+  background: #131c25;
+  border-radius: 0 6px 6px 0;
+}
+
+.ccr-author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--ccr-mono);
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.ccr-msg.user .ccr-author {
+  color: #86bffb;
+}
+
+.ccr-msg.assistant .ccr-author {
+  color: #f0a183;
+}
+
+.ccr-msg.assistant.is-codex .ccr-author {
+  color: var(--ccr-mint);
+}
+
+.ccr-msg.assistant.is-agy .ccr-author {
+  color: #c4b5fd;
+}
+
+.ccr-bubble {
+  padding: 6px 0 0 24px;
+  font-size: 16px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #e6eef4;
+}
+
+.ccr-answer {
+  padding: 7px 0 0 24px;
+  min-width: 0;
+  max-width: 900px;
+  user-select: text;
+}
+
+.ccr-gate {
+  border-left: 3px solid var(--ccr-orange);
+  background: #201c17;
+  padding: 10px 14px;
+  margin: 14px 0 0 24px;
+  line-height: 1.68;
+  font-size: 14.5px;
+  color: #eadbc6;
+  border-radius: 0 5px 5px 0;
+}
+
+.ccr-gate strong {
+  color: var(--ccr-orange);
+  margin-right: 10px;
+}
+
+.ccr-tools {
+  margin: 10px 0 0 24px;
+}
+
+.ccr-msg-end {
+  margin: 10px 0 0 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ccr-soft);
+}
+
+.ccr-reader-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13.5px;
+  color: var(--ccr-mint);
+  padding: 3px 8px;
+  border-radius: 4px;
+  transition: background-color 100ms ease-out;
+}
+
+.ccr-reader-act:hover {
+  background: #183030;
+  color: #8af9d8;
+}
+
+/* 新回复提示条 */
+.ccr-newbar {
+  padding: 7px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: center;
+  color: var(--ccr-orange);
+  background: #2a2117;
+  border-top: 1px solid #4c3b25;
+  font-size: 13.5px;
+  flex-shrink: 0;
+}
+
+.ccr-newbar button {
+  color: #241809;
+  background: var(--ccr-orange);
+  padding: 3px 11px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.ccr-newbar button:hover {
+  background: #ffcf91;
+}
+
+/* 底部本地草稿区 */
+.ccr-write {
+  border-top: 1px solid var(--ccr-line);
+  padding: 10px 24px 11px;
+  background: #0f1419;
+  flex-shrink: 0;
+}
+
+.ccr-quick {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow-x: auto;
+  margin-bottom: 8px;
+  scrollbar-width: none;
+}
+
+.ccr-quick::-webkit-scrollbar {
+  display: none;
+}
+
+.ccr-quick button {
+  padding: 3px 10px;
+  font-size: 13px;
+  border-radius: 4px;
+  background: #182129;
+  border: 1px solid #2a3843;
+  color: #c1d1dd;
+  white-space: nowrap;
+  flex: none;
+}
+
+.ccr-quick button:hover {
+  color: var(--ccr-mint);
+  border-color: var(--ccr-mint);
+}
+
+.ccr-writer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #3b4955;
+  background: #0b1015;
+  border-radius: 7px;
+  padding: 8px 10px;
+}
+
+.ccr-writer:focus-within {
+  border-color: var(--ccr-mint);
+}
+
+.ccr-writer textarea {
+  background: transparent;
+  min-width: 0;
+  flex: 1 1 auto;
+  resize: none;
+  outline: none;
+  border: none;
+  padding: 2px 0;
+  font-family: var(--ccr-mono);
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--ccr-fg);
+  max-height: 108px;
+}
+
+.ccr-writer textarea::placeholder {
+  color: #7d8e9d;
+}
+
+/* 窄屏响应：<=790px 隐藏固定左栏，改为按需抽屉；绝不产生整页横向溢出 */
+.ccr-mobile-only {
+  display: none;
+}
+
+@media (max-width: 1040px) {
+  .ccr-topic,
+  .ccr-write {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .ccr-stream {
+    padding: 15px 18px 14px;
+  }
+}
+
+@media (max-width: 790px) {
+  .ccr-aside-desktop {
+    display: none;
+  }
+  .ccr-mobile-only {
+    display: inline-flex;
+  }
+  .ccr-topic {
+    padding: 10px 12px;
+  }
+  .ccr-write {
+    padding: 8px 12px 9px;
+  }
+  .ccr-stream {
+    padding: 12px 12px 14px;
+  }
+  .ccr-bubble,
+  .ccr-answer {
+    padding-left: 4px;
+    font-size: 15px;
+  }
+  .ccr-gate,
+  .ccr-tools,
+  .ccr-msg-end {
+    margin-left: 4px;
+  }
+  .ccr-msg.user {
+    padding: 9px 11px;
+  }
+  .ccr-hide-sm {
+    display: none;
+  }
+}
