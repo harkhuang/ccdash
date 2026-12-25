@@ -83,22 +83,22 @@ def _build_entry_command(sess_dict: dict[str, Any], ssh_target: str) -> dict[str
         sock = term["tmux_socket"]
         tsess = term["tmux_session"]
         pane = term.get("tmux_pane") or ""
-        remote_cmd = f"tmux -L {sock} attach-session -t ={tsess}"
+        remote_cmd = f"ccdash attach {tsess}"
         ps_cmd = f'ssh -t {ssh_target} "{remote_cmd}"'
         return {
             "can_jump": True,
             "powershell_command": ps_cmd,
             "remote_command": remote_cmd,
             "pane": pane,
-            "note": "在 PowerShell 运行该命令即可直接进入原始终端（按 F12 可随时切回共享 DASH）",
+            "note": "在任意终端运行该命令即可加入同一个会话（Ctrl-b d 脱离，不会结束会话）",
         }
     prov = sess_dict.get("provider", "claude")
     return {
         "can_jump": False,
-        "powershell_command": f'ssh -t {ssh_target} "ccdash"',
-        "remote_command": f"ccdash start {prov}",
+        "powershell_command": "",
+        "remote_command": prov,
         "pane": None,
-        "note": sess_dict.get("jump_reason") or f"当前会话为只读；新会话请用 ccdash start {prov} 启动以支持直达",
+        "note": sess_dict.get("jump_reason") or f"该会话未经 ccdash 共享；新开终端直接运行 {prov} 即可共享",
     }
 
 
@@ -312,10 +312,6 @@ def create_app(
         if not svc._last_sessions:
             svc.refresh(full_history=True)
         return svc.get_analytics(project_key=project_key, provider=provider)
-
-    @app.get("/api/doctor")
-    def get_doctor() -> dict[str, Any]:
-        return svc.doctor()
 
     @app.get("/api/stream")
     async def sse_stream(

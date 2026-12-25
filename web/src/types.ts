@@ -1,13 +1,6 @@
 export type Provider = 'claude' | 'codex' | 'agy'
 export type RuntimeStatus = 'working' | 'waiting' | 'idle' | 'closed' | 'unknown'
-export type NavPage =
-  | 'overview'
-  | 'projects'
-  | 'sessions'
-  | 'inbox'
-  | 'messages'
-  | 'usage'
-  | 'diagnostics'
+export type NavPage = 'sessions' | 'messages' | 'usage'
 
 export interface TokenUsage {
   input_tokens: number | null
@@ -265,33 +258,4 @@ export interface BootstrapPayload {
   home_session_keys: string[]
   folded_online_keys: string[]
   refreshed_at_ms: number
-}
-
-export interface DoctorReport {
-  checked_at: string
-  config: Record<string, string>
-  storage: Record<string, boolean>
-  tmux: {
-    socket: string
-    server_running: boolean
-    desk_exists: boolean
-    desk_error: string | null
-    pane_count: number
-    client_count: number
-    clients: Array<{ client_tty: string; client_session: string; pane_id: string; width: number; height: number }>
-  }
-  discovery: Record<string, number>
-  online_details: Array<{
-    stable_key: string
-    provider: string
-    pid: number | null
-    tty: string | null
-    status: string
-    is_unlinked: boolean
-    can_read: boolean
-    can_jump: boolean
-    jump_reason: string
-    association_reason: string
-  }>
-  issues: Array<{ severity: string; scope: string; message: string }>
 }

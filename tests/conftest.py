@@ -26,16 +26,11 @@ def isolated_config(tmp_path: Path) -> CCDashConfig:
         home_dir=home,
         data_dir=data,
         db_path=data / "ccdash.sqlite",
-        managed_dir=data / "managed",
-        jump_log_path=data / "jump.log",
         claude_dir=claude,
         codex_dir=codex,
         tmux_socket=f"ccdash-unit-{int(time.time() * 1000) % 100000}",
-        desk_session_name="ccdash-desk",
         web_host="127.0.0.1",
         web_port=18999,
-        refresh_interval_ms=500,
-        message_poll_ms=200,
     )
 
 

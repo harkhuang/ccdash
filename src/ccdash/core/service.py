@@ -1,4 +1,4 @@
-"""CCDash 核心统一服务：全量发现、增量同步、终端绑定核验、已读同步、统计趋势与 Doctor 自检。"""
+"""CCDash 核心统一服务：全量发现、增量同步、终端绑定核验、已读同步与统计趋势。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from ..models import (
     TerminalBinding,
     TokenUsage,
 )
-from ..providers.agy import AgyProvider, _is_agy_interactive_process
+from ..providers.agy import AgyProvider
 from ..providers.base import ParsedSessionData, normalize_project_key
 from ..providers.claude import ClaudeProvider
 from ..providers.codex import CodexProvider
@@ -27,12 +27,11 @@ from ..tmux_ctrl.server import TmuxController, TmuxPaneInfo
 from .analytics import aggregate_projects, build_overview_and_trends, local_day_start_ms
 from .proc_scan import ProcInfo, scan_user_processes, verify_process_identity
 from .read_state import ReadStateManager, compute_unread
-from .registry import ManagedRecord, ManagedRegistry
 from .sender import SessionSender
 
 
 class CCDashService:
-    """被 TUI、Web API 和 CLI 共同使用的统一数据核心。"""
+    """被 Web API 和 CLI 共同使用的统一数据核心。"""
 
     def __init__(
         self,
@@ -46,7 +45,6 @@ class CCDashService:
         self.config.ensure_dirs()
         self.db = CCDashDB(self.config.db_path)
         self.read_state_mgr = ReadStateManager(self.db)
-        self.registry = ManagedRegistry(self.config.managed_dir)
         self.claude = ClaudeProvider(self.config.claude_dir)
         self.codex = CodexProvider(self.config.codex_dir)
         self.agy = AgyProvider(self.config.agy_dir)
@@ -66,7 +64,6 @@ class CCDashService:
         self,
         inst: RuntimeInstance,
         panes_by_tty: dict[str, TmuxPaneInfo],
-        managed_by_pid: dict[tuple[int, str], ManagedRecord],
     ) -> TerminalBinding:
         """实时核验运行实例是否绑定到专用 tmux socket 的有效 pane。"""
         if not inst.tty:
@@ -77,37 +74,13 @@ class CCDashService:
             )
 
         pane = panes_by_tty.get(inst.tty)
-        mrec = managed_by_pid.get((inst.pid, inst.proc_start))
 
         if pane is None:
-            if mrec is not None:
-                return TerminalBinding(
-                    can_jump=False,
-                    reason=f"曾由 ccdash 托管，但 tmux({self.config.tmux_socket}) 中未找到 TTY {inst.tty} 对应 pane",
-                    managed=True,
-                    source_kind="non_tmux",
-                )
             return TerminalBinding(
                 can_jump=False,
-                reason=f"运行在普通 SSH / VS Code 终端 ({inst.tty})，不在专用 tmux({self.config.tmux_socket}) 中（如需进入请使用 ccdash start {inst.provider}）",
+                reason=f"运行在普通 SSH / VS Code 终端 ({inst.tty})，不在 ccdash 共享 tmux 中（请在新终端直接运行 {inst.provider} 即自动共享）",
                 source_kind="non_tmux",
             )
-
-        if pane.session_name == self.config.desk_session_name:
-            return TerminalBinding(
-                can_jump=False,
-                reason="进程位于共享看板本身 pane，拒绝自跳",
-                source_kind="unknown",
-            )
-
-        if mrec is not None:
-            if mrec.tmux_pane != pane.pane_id or mrec.pane_tty != pane.pane_tty:
-                return TerminalBinding(
-                    can_jump=False,
-                    reason="托管登记 pane/tty 与实时 tmux 核验冲突，拒绝跳转",
-                    managed=True,
-                    source_kind="unknown",
-                )
 
         if inst.association_state != "verified" or not inst.session_id:
             reason = (
@@ -124,8 +97,7 @@ class CCDashService:
                 tmux_pane=pane.pane_id,
                 pane_tty=pane.pane_tty,
                 pane_pid=pane.pane_pid,
-                managed=mrec is not None,
-                source_kind="managed_tmux" if mrec else "direct_tmux",
+                source_kind="managed_tmux",
             )
 
         return TerminalBinding(
@@ -137,8 +109,7 @@ class CCDashService:
             tmux_pane=pane.pane_id,
             pane_tty=pane.pane_tty,
             pane_pid=pane.pane_pid,
-            managed=mrec is not None,
-            source_kind="managed_tmux" if mrec else "direct_tmux",
+            source_kind="managed_tmux",
         )
 
     def refresh(self, *, full_history: bool = True, now_ts: Optional[float] = None) -> list[Session]:
@@ -148,9 +119,6 @@ class CCDashService:
 
         # 1. 扫描进程与 tmux pane
         procs = self._proc_scanner()
-        live_by_pid = {p.pid: p for p in procs}
-        managed_records = self.registry.load_all(live_by_pid)
-        managed_by_pid = {(r.pid, r.proc_start): r for r in managed_records}
 
         panes = self.tmux.list_panes()
         panes_by_tty = {p.pane_tty: p for p in panes if p.pane_tty}
@@ -165,7 +133,7 @@ class CCDashService:
         unlinked_instances: list[RuntimeInstance] = []
 
         for inst in runtime_instances:
-            inst.terminal = self._bind_terminal(inst, panes_by_tty, managed_by_pid)
+            inst.terminal = self._bind_terminal(inst, panes_by_tty)
             if inst.session_id and inst.association_state == "verified":
                 key = (inst.provider, inst.session_id)
                 if key in runtime_by_key:
@@ -535,125 +503,4 @@ class CCDashService:
             "daily_7d": data["daily_7d"],
             "by_model": data["by_model"],
             "accounting_notes": data["accounting_notes"],
-        }
-
-    def doctor(self) -> dict[str, Any]:
-        """运行自检：核对 OS 实际运行进程与看板发现结果、tmux socket 状态、双 Provider 存储健康度。"""
-        procs = self._proc_scanner()
-        sessions = self.refresh(full_history=True)
-        panes = self.tmux.list_panes()
-        clients = self.tmux.list_clients()
-        desk_exists, desk_err = self.tmux.has_session(self.config.desk_session_name)
-
-        claude_instances = self.claude.discover_runtime_instances(procs)
-        codex_instances = self.codex.discover_runtime_instances(procs)
-        agy_instances = self.agy.discover_runtime_instances(procs)
-        claude_raw_procs = [p for p in procs if "claude" in p.cmdline.lower() and "ccdash" not in p.cmdline.lower()]
-        codex_raw_procs = [p for p in procs if "codex" in p.cmdline.lower() and "ccdash" not in p.cmdline.lower()]
-        agy_raw_procs = [p for p in procs if _is_agy_interactive_process(p)]
-        codex_daemon_procs = [
-            p for p in codex_raw_procs
-            if "app-server" in p.cmdline.lower() or "code-mode-host" in p.cmdline.lower() or "pid-update-loop" in p.cmdline.lower()
-        ]
-
-        online_sessions = [s for s in sessions if s.is_online]
-        unlinked = [s for s in online_sessions if s.is_unlinked]
-        jumpable = [s for s in online_sessions if s.can_jump]
-        readonly_online = [s for s in online_sessions if not s.can_jump]
-        claude_all = [s for s in sessions if s.provider == Provider.CLAUDE.value]
-        codex_all = [s for s in sessions if s.provider == Provider.CODEX.value]
-        agy_all = [s for s in sessions if s.provider == Provider.AGY.value]
-
-        issues: list[dict[str, str]] = []
-        for s in unlinked:
-            issues.append(
-                {
-                    "severity": "warning",
-                    "scope": f"{s.provider}:{s.runtime.pid if s.runtime else '?'}",
-                    "message": f"待关联进程：{s.status_reason}",
-                }
-            )
-        for s in readonly_online:
-            if not s.is_unlinked:
-                issues.append(
-                    {
-                        "severity": "info",
-                        "scope": s.stable_key,
-                        "message": f"在线但只读：{s.jump_reason}",
-                    }
-                )
-        if desk_err:
-            issues.append({"severity": "error", "scope": "tmux", "message": desk_err})
-
-        return {
-            "checked_at": datetime.now().isoformat(timespec="seconds"),
-            "config": {
-                "data_dir": str(self.config.data_dir),
-                "db_path": str(self.config.db_path),
-                "claude_dir": str(self.config.claude_dir),
-                "codex_dir": str(self.config.codex_dir),
-                "agy_dir": str(self.config.agy_dir),
-                "tmux_socket": self.config.tmux_socket,
-                "desk_session": self.config.desk_session_name,
-            },
-            "storage": {
-                "claude_dir_exists": self.config.claude_dir.is_dir(),
-                "claude_sessions_dir_exists": (self.config.claude_dir / "sessions").is_dir(),
-                "codex_dir_exists": self.config.codex_dir.is_dir(),
-                "codex_state_sqlite_exists": (self.config.codex_dir / "state_5.sqlite").is_file(),
-                "codex_history_sqlite_exists": (self.config.codex_dir / "thread_history_1.sqlite").is_file(),
-                "agy_dir_exists": self.config.agy_dir.is_dir(),
-                "agy_summaries_db_exists": (self.config.agy_dir / "conversation_summaries.db").is_file(),
-            },
-            "tmux": {
-                "socket": self.config.tmux_socket,
-                "server_running": self.tmux.server_running(),
-                "desk_exists": desk_exists,
-                "desk_error": desk_err,
-                "pane_count": len(panes),
-                "client_count": len(clients),
-                "clients": [c.__dict__ for c in clients.values()],
-            },
-            "discovery": {
-                "os_claude_procs": len(claude_raw_procs),
-                "os_claude_logical_instances": len(claude_instances),
-                "os_codex_interactive_procs": len(codex_raw_procs) - len(codex_daemon_procs),
-                "os_codex_logical_instances": len(codex_instances),
-                "os_codex_daemon_procs_ignored": len(codex_daemon_procs),
-                "os_agy_procs": len(agy_raw_procs),
-                "os_agy_logical_instances": len(agy_instances),
-                "total_discovered_sessions": len(sessions),
-                "claude_sessions": len(claude_all),
-                "claude_online": sum(1 for s in claude_all if s.is_online),
-                "claude_readable": sum(1 for s in claude_all if s.can_read),
-                "claude_jumpable": sum(1 for s in claude_all if s.can_jump),
-                "codex_sessions": len(codex_all),
-                "codex_online": sum(1 for s in codex_all if s.is_online),
-                "codex_readable": sum(1 for s in codex_all if s.can_read),
-                "codex_jumpable": sum(1 for s in codex_all if s.can_jump),
-                "agy_sessions": len(agy_all),
-                "agy_online": sum(1 for s in agy_all if s.is_online),
-                "agy_readable": sum(1 for s in agy_all if s.can_read),
-                "agy_jumpable": sum(1 for s in agy_all if s.can_jump),
-                "online_sessions": len(online_sessions),
-                "jumpable_sessions": len(jumpable),
-                "readonly_online_sessions": len(readonly_online),
-                "unlinked_processes": len(unlinked),
-            },
-            "online_details": [
-                {
-                    "stable_key": s.stable_key,
-                    "provider": s.provider,
-                    "pid": s.runtime.pid if s.runtime else None,
-                    "tty": s.runtime.tty if s.runtime else None,
-                    "status": s.status.value,
-                    "is_unlinked": s.is_unlinked,
-                    "can_read": s.can_read,
-                    "can_jump": s.can_jump,
-                    "jump_reason": s.jump_reason,
-                    "association_reason": s.runtime.association_reason if s.runtime else "",
-                }
-                for s in online_sessions
-            ],
-            "issues": issues,
         }

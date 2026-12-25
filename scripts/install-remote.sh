@@ -32,24 +32,8 @@ exec "$VENV_DIR/bin/python" -m ccdash.cli "\$@"
 EOF
 chmod +x "$BIN_DIR/ccdash"
 
-# 便捷启动别名：ccstart / cxstart / agystart
-cat > "$BIN_DIR/ccstart" <<EOF
-#!/usr/bin/env bash
-exec "$BIN_DIR/ccdash" start claude "\$@"
-EOF
-chmod +x "$BIN_DIR/ccstart"
-
-cat > "$BIN_DIR/cxstart" <<EOF
-#!/usr/bin/env bash
-exec "$BIN_DIR/ccdash" start codex "\$@"
-EOF
-chmod +x "$BIN_DIR/cxstart"
-
-cat > "$BIN_DIR/agystart" <<EOF
-#!/usr/bin/env bash
-exec "$BIN_DIR/ccdash" start agy "\$@"
-EOF
-chmod +x "$BIN_DIR/agystart"
+# 共享 shim：之后在任意终端直接运行 claude / codex / agy 即自动共享给网页与其他终端
+"$BIN_DIR/ccdash" setup || echo "[CCDash] 提示：未找到 claude/codex，稍后安装后再运行 ccdash setup"
 
 # 3. 构建 Web 前端（React + TypeScript + Vite）
 if [ -d "$ROOT_DIR/web" ] && command -v npm >/dev/null 2>&1; then
@@ -67,4 +51,4 @@ fi
 chmod +x "$ROOT_DIR/scripts/ccdash-service.sh" "$ROOT_DIR/scripts/uninstall-remote.sh"
 "$ROOT_DIR/scripts/ccdash-service.sh" restart
 
-echo "[CCDash] 安装完成。运行 ccdash doctor 检查状态。"
+echo "[CCDash] 安装完成。打开新终端后直接运行 claude / codex 即可共享；ccdash ls 查看会话。"

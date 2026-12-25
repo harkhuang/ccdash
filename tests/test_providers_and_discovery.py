@@ -108,11 +108,8 @@ def test_t02_t03_t04_claude_and_codex_full_discovery_same_project(isolated_confi
     assert len(unlinked) == 1 and unlinked[0].runtime.pid == 3005
     assert not unlinked[0].can_jump and unlinked[0].status == RuntimeStatus.UNKNOWN
 
-    # 6. Doctor 自检反映过滤掉的守护进程和待关联进程
-    doc = svc.doctor()
-    assert doc["discovery"]["os_codex_daemon_procs_ignored"] == 1
-    assert doc["discovery"]["unlinked_processes"] == 1
-    assert doc["discovery"]["jumpable_sessions"] == 2
+    # 6. 可共享（绑定 tmux）会话数
+    assert sum(1 for x in sessions if x.can_jump) == 2
 
 
 def test_t05_different_projects_same_name_no_collision(isolated_config):

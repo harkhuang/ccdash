@@ -1,64 +1,34 @@
-# CCDash V1.1 — 个人 AI 多 Agent 总控工作台
+# CCDash — 多终端 + Web 共享原生 Claude / Codex 会话
 
-CCDash 是一套面向同时管理多个 **Claude Code** 与 **OpenAI Codex CLI** 会话的个人开发者总控工作台。采用**一套 Python + SQLite 数据核心、两个操作界面（Terminal TUI + Web Dashboard）**，后端统一运行在远端 Linux 开发机，Windows 本地零复杂服务依赖。
+**只做一件事**：你照常在任意终端里直接敲 `claude` / `codex` / `agy`，这个会话就自动对**其他终端**和 **Web** 共享——
+另一个终端可以 `attach` 进同一个会话，网页能实时读取对话并把消息发进同一个会话。
 
-> 📘 **完整部署与配置步骤请阅读：[安装与运维手册 (docs/INSTALL.md)](docs/INSTALL.md)**
+## 用法
 
-## 核心特性
-
-- **全量 AI 会话感知**：自动发现原生 `claude` / `codex`、VS Code Remote SSH 终端、普通 SSH 终端、tmux 及历史会话，支持零 Token 在线实例与未关联进程（“待关联”）识别；内置 `ccdash doctor` 进程自检。
-- **双 Provider 独立适配**：分别针对 Claude Code（`~/.claude/sessions/<pid>.json` + `procStart` + 项目 JSONL）与 Codex CLI（`/proc/<pid>/fd` 锁文件绑定 + rollout JSONL + 只读 SQLite 历史回退）独立建模与 Token 去重统计。
-- **三维度独立状态**：运行状态（工作/等待/空闲/关闭/未知）、消息状态（醒目未读/已读）与操作能力（绿底黑粗体 `[进入]` / 灰色 `[只读]`）严格解耦，互不覆盖。
-- **鼠标优先的终端工作台 (TUI)**：深色高密度界面、精确 `wcwidth` CJK 宽度 HitMap 保证按钮纵向对齐，每终端独立单/双击仲裁，支持 `J` / `N` / `R` / `M` / `F12` / `/` 搜索 / 排序 / 趋势切换。
-- **多端共享与精准跳转**：基于专用 `tmux -L ccdash` 与原子 OSC-777 来源封包，支持多个终端共享同一 DASH 与同一 AI 会话，**谁点击进入谁切换，谁按 F12 谁独立返回**，执行 8 环身份校验与跳转后回读核验。
-- **现代深色 Web Dashboard**：FastAPI + 500ms SSE + React/TypeScript/Tailwind，提供 Overview、Projects、Sessions、Inbox、三栏 Messages 实时消息中心、Usage 用量分析与 Diagnostics 自检页面，与 TUI 共享单调已读水位。
-
-## 快速开始
-
-### 1. 远端 Linux 一键安装
 ```bash
-git clone https://github.com/harkhuang/ccdash.git ~/ccdash
-cd ~/ccdash
-bash scripts/install-remote.sh
+bash scripts/install-remote.sh     # 一次性安装（等价于 pip 安装 + ccdash setup + 启动 Web 服务）
+# 打开一个新终端，然后——
+
+claude                 # 和原来完全一样用；背后自动跑在专用 tmux 里（无状态栏、无快捷键劫持）
+ccdash ls              # 列出所有共享中的会话
+ccdash attach [名称]    # 在另一个终端加入同一个会话（Ctrl-b d 脱离，会话继续运行）
+ccdash web             # 浏览器打开 http://127.0.0.1:18799 ：读取对话 + 发送消息 + Token 用量
 ```
 
-### 2. Windows PowerShell 快捷入口安装
-```powershell
-git clone https://github.com/harkhuang/ccdash.git "$env:USERPROFILE\Documents\ccdash"
-cd "$env:USERPROFILE\Documents\ccdash"
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -RemoteHost "<user>@<linux-host>"
-```
+Windows 本地：`scripts/install-windows.ps1 -RemoteHost user@host` 后，`dash` = 加入远端共享会话，`dash -Web` = 打开网页（自动 SSH 隧道）。
 
-### 3. 日常使用
-- **PowerShell**：
-  ```powershell
-  dash             # 进入共享终端总控工作台 (TUI)
-  dash -Web        # 自动建立 SSH 隧道并在浏览器打开 Web 总控工作台
-  dash -Doctor     # 运行远端环境与进程发现自检
-  ```
-- **远端 Linux / VS Code 工程目录**：
-  ```bash
-  ccdash start claude [原生参数...]   # 或快捷命令: ccstart
-  ccdash start codex  [原生参数...]   # 或快捷命令: cxstart
-  ```
+## 它如何做到“原生”
 
-## 终端工作台 (TUI) 交互速查
+- `ccdash setup` 在 PATH 最前面放一个 `claude`/`codex`/`agy` shim。shim 判断：
+  - 交互式终端 → 在专用 `tmux -L ccdash` 里启动**真实**命令并 attach（保留 cwd、全部环境变量、全部参数，终端大小一致）；
+  - 非交互（管道、`-p/--print`、`--version`、`mcp`/`exec` 等子命令、`CCDASH_BYPASS=1`、已在共享会话内）→ **原样 exec**，零影响。
+- agent 退出 = 会话结束，回到你原来的 shell；关掉终端窗口 = 会话继续在后台，`ccdash attach` 随时回来。
+- Web 通过 `/proc` + 各 CLI 自己的日志发现会话、读取对话；发送消息经 tmux bracketed-paste 投递，并以日志里真实出现的用户消息作为“已接收”确认（不自动重发）。
+- 卸载：`ccdash setup --uninstall`（不影响正在运行的会话）。
 
-| 区域与操作 | 动作 |
-|---|---|
-| 绿色粗体 **`[进入]`** | 单击立即将发起终端精准切入原 Claude / Codex 会话 |
-| 灰色 **`[只读]`** | 单击打开该会话实时消息页 |
-| **运行状态**（工作/等待/空闲/关闭/未知） | 单击进入会话详情与终端诊断（不标已读） |
-| **未读标记**或**会话正文** | 单击打开实时消息页；双击会话正文直达原会话 |
-| **PROJECTS 工程行** | 单击进工程详情；双击仅当该工程全部候选中只有 1 条且可跳时直达 |
+## 范围（刻意保持小）
 
-快捷键：`J` 进入 · `N` 下一等待 · `R` 阅读 · `M` 标已读 · `F12` 独立回看板 · `Enter` 详情 · `Esc` 返回 · `Tab` 切区/下一未读 · `/` 搜索 · `s` 排序 · `f` 筛选 · `t` 趋势周期 · `D` 自检 · `Q` 仅退出看板
+保留：共享（终端 ↔ 终端 ↔ Web）、对话阅读/发送、会话与 Token 用量。
+已删除：TUI 总控看板、鼠标 HitMap、F12/跳转 8 环校验、doctor、托管登记、`ccdash start/desk/jump/list`、`ccstart/cxstart/agystart`、Overview/Projects/Inbox/Diagnostics 页面、Skill 提炼。
 
-## 文档索引
-- [安装与运维手册](docs/INSTALL.md)
-- [架构设计文档](docs/architecture.md)
-- [Claude / Codex Provider 适配与统计口径说明](docs/providers.md)
-- [测试与验收报告](docs/test-report.md)
-
-## 开源协议
-本项目采用 [MIT License](LICENSE) 开源。
+文档：[安装](docs/INSTALL.md) · [架构](docs/architecture.md) · [Provider 口径](docs/providers.md)

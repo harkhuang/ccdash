@@ -7,10 +7,9 @@ import { ActionCapabilityButton, ProviderBadge, StatusBadge, UnreadBadge } from 
 interface Props {
   sessions: Session[]
   onOpenMessages: (s: Session) => void
-  onInspectSession: (s: Session) => void
 }
 
-export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInspectSession }) => {
+export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages }) => {
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState<'all' | 'claude' | 'codex' | 'agy'>('all')
   const [onlyOnline, setOnlyOnline] = useState(false)
@@ -109,7 +108,7 @@ export const SessionsPage: React.FC<Props> = ({ sessions, onOpenMessages, onInsp
             {filtered.slice(0, 150).map((s) => (
               <tr key={s.stable_key} className="hover:bg-slate-800/30">
                 <td className="whitespace-nowrap px-3 py-2">
-                  <StatusBadge status={s.status} reason={s.status_reason} onClick={() => onInspectSession(s)} />
+                  <StatusBadge status={s.status} reason={s.status_reason} />
                 </td>
                 <td className="whitespace-nowrap px-2 py-2">
                   <UnreadBadge unread={s.is_unread} onClick={() => onOpenMessages(s)} />

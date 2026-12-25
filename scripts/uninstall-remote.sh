@@ -1,31 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 安全卸载脚本：仅停止 CCDash Web 服务、关闭共享 DASH 看板、移除 ~/.local/bin/ccdash* 快捷命令。
-# 严格保护：绝不终止任何正在运行的 Claude Code 或 Codex CLI 进程，默认保留已读数据库以便回滚。
+# 卸载：停止 Web 服务、移除 claude/codex/agy 共享 shim 与 shell 配置、移除 ccdash 命令。
+# 不会终止任何正在运行的 claude/codex 会话（它们继续在 tmux 中运行，可用 tmux -L ccdash attach 接入）。
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SOCKET="${CCDASH_TMUX_SOCKET:-ccdash}"
-DESK="${CCDASH_DESK_SESSION:-ccdash-desk}"
 
 echo "[CCDash Uninstall] 停止 Web 服务..."
-if [ -x "$ROOT_DIR/scripts/ccdash-service.sh" ]; then
-  "$ROOT_DIR/scripts/ccdash-service.sh" stop || true
-fi
+"$ROOT_DIR/scripts/ccdash-service.sh" stop || true
 
-echo "[CCDash Uninstall] 仅关闭共享 DASH 会话（保留所有运行中的工程 Claude/Codex 会话）..."
-if tmux -L "$SOCKET" has-session -t "=$DESK" 2>/dev/null; then
-  tmux -L "$SOCKET" kill-session -t "=$DESK" || true
-fi
+echo "[CCDash Uninstall] 移除共享 shim 与 shell 配置..."
+"$HOME/.local/bin/ccdash" setup --uninstall || true
 
-echo "[CCDash Uninstall] 移除用户级快捷命令..."
-rm -f "$HOME/.local/bin/ccdash" "$HOME/.local/bin/ccstart" "$HOME/.local/bin/cxstart" "$HOME/.local/bin/agystart"
+rm -f "$HOME/.local/bin/ccdash"
 
 if [ "${1:-}" = "--purge-data" ]; then
-  echo "[CCDash Uninstall] 清理本地数据目录 ~/.local/share/ccdash..."
   rm -rf "$HOME/.local/share/ccdash"
-else
-  echo "[CCDash Uninstall] 已保留持久化数据目录 ~/.local/share/ccdash（如需一并清理请追加 --purge-data）。"
+  echo "[CCDash Uninstall] 已清理数据目录 ~/.local/share/ccdash"
 fi
-
-echo "[CCDash Uninstall] 完成。正在运行的 Claude / Codex 进程未受影响。"
+echo "[CCDash Uninstall] 完成。"

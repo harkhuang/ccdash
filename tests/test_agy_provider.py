@@ -16,10 +16,7 @@ from ccdash.core.sender import analyze_pane_screen
 from ccdash.core.service import CCDashService
 from ccdash.models import Provider, RuntimeStatus
 from ccdash.providers.agy import AgyProvider
-from ccdash.tmux_ctrl.launcher import start_managed_session
 from ccdash.tmux_ctrl.server import TmuxPaneInfo
-from ccdash.tui.app import CCDashTUI
-from ccdash.tui.input_parser import InputEvent
 from ccdash.web.api import create_app
 from conftest import DummyTmux, write_jsonl
 
@@ -337,28 +334,11 @@ def test_agy_sync_messages_tokens_and_fullstack_integration(isolated_config):
     assert msgs[2].is_complete is True
     assert meta["status"] == "idle"
 
-    # Doctor & Analytics & TUI & Web API 全链路
-    doc = svc.doctor()
-    assert doc["discovery"]["os_agy_procs"] == 1
-    assert doc["discovery"]["agy_sessions"] == 1
-    assert doc["discovery"]["agy_jumpable"] == 1
-    assert doc["storage"]["agy_summaries_db_exists"] is True
-
+    # Analytics & Web API 全链路
     analytics = svc.get_analytics()
     assert analytics["overview"]["agy_sessions"] == 1
     assert analytics["overview"]["today_tokens"] == 6850
     assert sum(b["agy_tokens"] for b in analytics["hourly"]) == 6850
-
-    # TUI f 筛选应能切到 agy 并渲染出 Agy 列
-    tui = CCDashTUI(svc)
-    tui.refresh_data(full_history=True)
-    frame = tui.render_once(width=120, height=32)
-    assert "Agy:1" in frame
-    assert "Agy   " in frame
-    # 按三次 f: None -> claude -> codex -> agy
-    for _ in range(3):
-        tui.handle_event(InputEvent(kind="key", key="f"))
-    assert tui.state.provider_filter == "agy"
 
     # Web API 验证
     app = create_app(isolated_config, service=svc)
@@ -373,77 +353,6 @@ def test_agy_sync_messages_tokens_and_fullstack_integration(isolated_config):
     r_msgs = client.get(f"/api/sessions/agy/{cid}/messages")
     assert r_msgs.status_code == 200
     assert len(r_msgs.json()["messages"]) == 3
-
-
-def test_agy_launcher_does_not_default_to_dangerously_skip_permissions(isolated_config):
-    captured_cmds: list[list[str]] = []
-
-    class FakeProc:
-        returncode = 0
-        stdout = ""
-        stderr = ""
-
-    def fake_run(self, args, **kwargs):
-        captured_cmds.append(list(args))
-        return FakeProc()
-
-    with (
-        patch("ccdash.tmux_ctrl.launcher.TmuxController.run", fake_run),
-        patch("ccdash.tmux_ctrl.launcher.TmuxController.configure_server_bindings", MagicMock()),
-        patch("ccdash.tmux_ctrl.launcher.TmuxController.list_panes", return_value=[]),
-    ):
-        # 1. 默认无参数 -> 不再自动附带 --dangerously-skip-permissions（保守默认）
-        sess1, _ = start_managed_session(
-            isolated_config,
-            "agy",
-            [],
-            cwd="/tmp",
-            detach=True,
-            binary_override="/usr/local/bin/agy",
-        )
-        assert sess1.startswith("ag-")
-        inner1 = captured_cmds[-1][-1]
-        assert "/usr/local/bin/agy;" in inner1
-        assert "--dangerously-skip-permissions" not in inner1
-
-        # 2. 透传额外参数 -> 仅保留用户显式参数，不自动注入危险权限跳过
-        start_managed_session(
-            isolated_config,
-            "agy",
-            ["--model", "gemini-4-neon-high"],
-            cwd="/tmp",
-            detach=True,
-            binary_override="/usr/local/bin/agy",
-        )
-        inner2 = captured_cmds[-1][-1]
-        assert "/usr/local/bin/agy --model gemini-4-neon-high;" in inner2
-        assert "--dangerously-skip-permissions" not in inner2
-
-        # 3. 显式传入 --dangerously-skip-permissions -> 被移除，无法启用危险权限跳过
-        start_managed_session(
-            isolated_config,
-            "agy",
-            ["--dangerously-skip-permissions", "--continue"],
-            cwd="/tmp",
-            detach=True,
-            binary_override="/usr/local/bin/agy",
-        )
-        inner3 = captured_cmds[-1][-1]
-        assert "--dangerously-skip-permissions" not in inner3
-        assert "--continue" in inner3
-
-        # 4. 显式传入 --sandbox -> 无危险权限跳过注入
-        start_managed_session(
-            isolated_config,
-            "agy",
-            ["--sandbox"],
-            cwd="/tmp",
-            detach=True,
-            binary_override="/usr/local/bin/agy",
-        )
-        inner4 = captured_cmds[-1][-1]
-        assert "--dangerously-skip-permissions" not in inner4
-        assert "--sandbox" in inner4
 
 
 def test_agy_analyze_pane_screen():

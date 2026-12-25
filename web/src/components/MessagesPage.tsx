@@ -9,14 +9,11 @@ import {
   Copy,
   GitBranch,
   History,
-  Info,
   Loader2,
   Menu,
-  Plus,
   Search,
   Send,
   Sparkles,
-  Terminal,
   User,
   Wrench,
   X,
@@ -40,7 +37,6 @@ import type {
   Session,
 } from '../types'
 import { MarkdownView } from './MarkdownView'
-import { SkillExtractModal, type SkillExtractRequest } from './SkillExtractModal'
 import '../styles/reader.css'
 
 interface Props {
@@ -49,7 +45,6 @@ interface Props {
   selectedSessionKey: string | null
   onSelectSession: (key: string) => void
   onReadUpdated: () => void
-  onInspectSession: (session: Session) => void
   /** 注册“离开 Messages 回到其他页面时确认实际已读末尾”的回调 */
   onRegisterLeaveAck?: (fn: (() => Promise<void>) | null) => void
 }
@@ -256,7 +251,6 @@ export const MessagesPage: React.FC<Props> = ({
   selectedSessionKey,
   onSelectSession,
   onReadUpdated,
-  onInspectSession,
   onRegisterLeaveAck,
 }) => {
   // 筛选状态：全部 / 在线 / 可回复 / 未读 + 搜索 + 提供方 + 工程
@@ -283,23 +277,19 @@ export const MessagesPage: React.FC<Props> = ({
   const [submittingKeys, setSubmittingKeys] = useState<Record<string, boolean>>({})
   const [localErrorBySession, setLocalErrorBySession] = useState<Record<string, string>>({})
 
-  // 终端菜单、草稿、提炼弹窗、Toast
-  const [terminalMenuOpen, setTerminalMenuOpen] = useState(false)
+  // 草稿、Toast
   const [draft, setDraft] = useState('')
-  const [extractReq, setExtractReq] = useState<SkillExtractRequest | null>(null)
   const [toastMsg, setToastMsg] = useState('')
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null)
   const writerRef = useRef<HTMLTextAreaElement | null>(null)
-  const terminalMenuRef = useRef<HTMLDivElement | null>(null)
   const isAtBottomRef = useRef<boolean>(true)
   const messagesRef = useRef<MessageItem[]>([])
   const msgSigRef = useRef<string>('0')
   const prevCountRef = useRef<number>(0)
   const reqSeqRef = useRef<number>(0)
   const toastTimerRef = useRef<number | null>(null)
-  const selectionPendingRef = useRef<{ noteKey: string; text: string } | null>(null)
   const isComposingRef = useRef<boolean>(false)
 
   const showToast = useCallback((msg: string) => {
@@ -357,18 +347,6 @@ export const MessagesPage: React.FC<Props> = ({
     return ordered.find((s) => s.is_unread) || null
   }, [sessions, activeSession])
 
-  // 关闭点击外部的终端下拉菜单
-  useEffect(() => {
-    if (!terminalMenuOpen) return
-    const onDocClick = (e: MouseEvent) => {
-      if (terminalMenuRef.current && !terminalMenuRef.current.contains(e.target as Node)) {
-        setTerminalMenuOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', onDocClick)
-    return () => document.removeEventListener('mousedown', onDocClick)
-  }, [terminalMenuOpen])
-
   // 同步当前会话的本地草稿（严格按 provider + full_session_id 隔离）
   useEffect(() => {
     if (!activeSession) {
@@ -376,7 +354,6 @@ export const MessagesPage: React.FC<Props> = ({
       return
     }
     setDraft(readDraft(activeSession.provider, activeSession.session_id))
-    setTerminalMenuOpen(false)
   }, [activeSession?.provider, activeSession?.session_id])
 
   // 自适应草稿输入框高度
@@ -677,7 +654,6 @@ export const MessagesPage: React.FC<Props> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (extractReq) return
       const tag = (e.target as HTMLElement | null)?.tagName
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if (e.key === 'End' && !typing) {
@@ -700,7 +676,7 @@ export const MessagesPage: React.FC<Props> = ({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [extractReq, scrollToBottom, hiddenTurnCount, toggleHistory, handleConfirmRead])
+  }, [scrollToBottom, hiddenTurnCount, toggleHistory, handleConfirmRead])
 
   // 本地草稿变更与快捷填充（快捷指令只填充输入框，绝不自动提交）
   const handleDraftChange = (value: string) => {
@@ -834,69 +810,6 @@ export const MessagesPage: React.FC<Props> = ({
         return next
       })
     }
-  }
-
-  // 在 pointerdown 捕获选区（点击按钮前浏览器尚未清空 selection）
-  const captureSelectionForMessage = (
-    e: React.PointerEvent<HTMLButtonElement>,
-    noteKey: string
-  ) => {
-    selectionPendingRef.current = null
-    const article = e.currentTarget.closest<HTMLElement>('[data-assistant-article]')
-    const answerArea = article?.querySelector<HTMLElement>('.ccr-answer')
-    const sel = window.getSelection()
-    if (
-      answerArea &&
-      sel &&
-      sel.rangeCount > 0 &&
-      sel.anchorNode &&
-      sel.focusNode &&
-      answerArea.contains(sel.anchorNode) &&
-      answerArea.contains(sel.focusNode)
-    ) {
-      const selectedText = sel.toString().trim()
-      if (selectedText) {
-        selectionPendingRef.current = { noteKey, text: selectedText }
-      }
-    }
-  }
-
-  const openSkillExtractForMessage = (turn: TurnGroup, msg: MessageItem) => {
-    if (!activeSession) return
-    const noteKey = `${activeSession.provider}:${activeSession.session_id}:${msg.message_id}`
-    const pending = selectionPendingRef.current
-    const selectedExcerpt = pending && pending.noteKey === noteKey ? pending.text : null
-    selectionPendingRef.current = null
-
-    const provLabel =
-      activeSession.provider === 'claude' ? 'Claude' : activeSession.provider === 'codex' ? 'Codex' : 'Agy'
-    setExtractReq({
-      noteKey,
-      provider: activeSession.provider,
-      sessionId: activeSession.session_id,
-      messageId: msg.message_id,
-      defaultSource: `${activeSession.project_name} · ${provLabel} · ${msg.message_id}`,
-      defaultAsk: turn.userMsg?.text || '',
-      defaultEvidence: msg.text || '',
-      selectedExcerpt,
-      isManualBlank: false,
-    })
-  }
-
-  const openBlankSkillExtract = () => {
-    const prov = activeSession?.provider || 'manual'
-    const sid = activeSession?.session_id || 'personal'
-    setExtractReq({
-      noteKey: `manual:${prov}:${sid}`,
-      provider: prov,
-      sessionId: sid,
-      messageId: null,
-      defaultSource: '',
-      defaultAsk: '',
-      defaultEvidence: '',
-      selectedExcerpt: null,
-      isManualBlank: true,
-    })
   }
 
   const latestAssistantId = useMemo(() => {
@@ -1070,7 +983,7 @@ export const MessagesPage: React.FC<Props> = ({
                   {isReplyable ? (
                     <span className="ccr-tag ccr-tag-replyable ml-auto">可回复</span>
                   ) : !s.can_jump ? (
-                    <span className="ml-auto text-[11px] text-[#6d7f8e]">只读</span>
+                    <span className="ml-auto text-[11px] text-[#6d7f8e]">未共享</span>
                   ) : null}
                 </div>
 
@@ -1227,14 +1140,12 @@ export const MessagesPage: React.FC<Props> = ({
                     : 'Agy'}
                 </span>
 
-                <button
-                  type="button"
-                  onClick={() => onInspectSession(activeSession)}
-                  title={`${liveStatusReason || activeSession.status_reason}（点击查看会话诊断，不会标为已读）`}
-                  className={`ccr-tag ${activeStatusMeta.cls} cursor-pointer transition hover:brightness-125`}
+                <span
+                  title={liveStatusReason || activeSession.status_reason}
+                  className={`ccr-tag ${activeStatusMeta.cls}`}
                 >
                   {activeStatusMeta.label}
-                </button>
+                </span>
 
                 {activeSession.is_unread ? (
                   <span className="ccr-tag ccr-tag-unread">未读</span>
@@ -1267,117 +1178,28 @@ export const MessagesPage: React.FC<Props> = ({
                     <span className="ccr-hide-sm">确认已读</span>
                   </button>
 
-                  {/* 终端菜单：收起 SSH / tmux 复制命令与只读原因 */}
-                  <div className="relative" ref={terminalMenuRef}>
+                  {activeSession.can_jump ? (
                     <button
                       type="button"
-                      onClick={() => setTerminalMenuOpen((v) => !v)}
-                      aria-expanded={terminalMenuOpen}
+                      onClick={async () => {
+                        const ok = await copyTextSafe(activeSession.entry.powershell_command)
+                        showToast(ok ? '已复制进入命令（不会触发已读）' : '复制失败')
+                      }}
                       className="ccr-txtbtn"
+                      title={activeSession.entry.powershell_command}
                     >
-                      <Terminal className="h-3.5 w-3.5 text-[#58e1c3]" />
-                      <span>终端</span>
-                      <ChevronDown className="h-3 w-3 opacity-75" />
+                      <Copy className="h-3.5 w-3.5 text-[#58e1c3]" />
+                      <span>复制进入命令</span>
                     </button>
-
-                    {terminalMenuOpen && (
-                      <div className="absolute right-0 top-full z-30 mt-1.5 w-[min(420px,90vw)] rounded-lg border border-[#34424d] bg-[#131b22] p-3.5 text-[13px] shadow-2xl">
-                        <div className="flex items-center justify-between gap-2 pb-2">
-                          <span className="font-semibold text-[#e1e8ed]">
-                            {activeSession.can_jump ? '进入原始终端（共享 tmux）' : '只读会话说明'}
-                          </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                              activeSession.can_jump
-                                ? 'bg-[#183725] text-[#83dc94]'
-                                : 'bg-[#232d35] text-[#9baab7]'
-                            }`}
-                          >
-                            {activeSession.can_jump ? '可直达' : '只读'}
-                          </span>
-                        </div>
-
-                        {!activeSession.can_jump && (
-                          <div className="mb-2.5 rounded border border-[#3a454f] bg-[#0e141a] px-2.5 py-2 text-[12.5px] leading-relaxed text-[#b9c7d3]">
-                            <div className="font-medium text-[#ffba64]">只读原因</div>
-                            <div className="mt-0.5">{activeSession.jump_reason || activeSession.entry.note}</div>
-                          </div>
-                        )}
-
-                        <div className="space-y-2">
-                          <div className="rounded border border-[#283139] bg-[#0b1014] p-2">
-                            <div className="mb-1 text-[11.5px] text-[#8495a5]">
-                              {activeSession.can_jump ? 'PowerShell 直达命令' : '打开远程看板 (PowerShell)'}
-                            </div>
-                            <code className="ccr-mono block overflow-x-auto whitespace-nowrap text-[12px] text-[#58e1c3]">
-                              {activeSession.entry.powershell_command}
-                            </code>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const ok = await copyTextSafe(activeSession.entry.powershell_command)
-                                showToast(ok ? '已复制 PowerShell 命令（不会触发已读）' : '复制失败')
-                                setTerminalMenuOpen(false)
-                              }}
-                              className="ccr-txtbtn mt-2 w-full"
-                            >
-                              <Copy className="h-3.5 w-3.5" />
-                              {activeSession.can_jump ? '复制 PowerShell 进入命令' : '复制打开看板命令'}
-                            </button>
-                          </div>
-
-                          {activeSession.entry.remote_command && (
-                            <div className="rounded border border-[#283139] bg-[#0b1014] p-2">
-                              <div className="mb-1 text-[11.5px] text-[#8495a5]">
-                                {activeSession.can_jump ? '远端主机 tmux 命令' : '远端新建可共享会话命令'}
-                              </div>
-                              <code className="ccr-mono block overflow-x-auto whitespace-nowrap text-[12px] text-[#b9d7f5]">
-                                {activeSession.entry.remote_command}
-                              </code>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const ok = await copyTextSafe(activeSession.entry.remote_command)
-                                  showToast(ok ? '已复制远端命令（不会触发已读）' : '复制失败')
-                                  setTerminalMenuOpen(false)
-                                }}
-                                className="ccr-txtbtn mt-2 w-full"
-                              >
-                                <Copy className="h-3.5 w-3.5" /> 复制远端命令
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="mt-2.5 flex items-center justify-between border-t border-[#283139] pt-2 text-[12px] text-[#8495a5]">
-                          <span>{activeSession.can_jump ? '进入后按 F12 返回共享 DASH' : '仅复制命令，不接管原进程'}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTerminalMenuOpen(false)
-                              onInspectSession(activeSession)
-                            }}
-                            className="inline-flex items-center gap-1 text-[#58e1c3] hover:underline"
-                          >
-                            <Info className="h-3.5 w-3.5" /> 查看诊断
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={openBlankSkillExtract}
-                    className="ccr-txtbtn ccr-hide-sm"
-                    title="打开空白 Skill 提炼弹窗，粘贴自定义问答"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> 粘贴问答
-                  </button>
+                  ) : (
+                    <span className="ccr-hide-sm text-[12px] text-[#6d7f8e]" title={activeSession.jump_reason}>
+                      未共享 · 请在新终端直接运行 claude/codex 后可从网页发送
+                    </span>
+                  )}
                 </div>
               </div>
 
-              {/* 第 2 行：Git 分支、短 ID、上下文与用量、只读快捷查因 */}
+              {/* 第 2 行：Git 分支、短 ID、上下文与用量 */}
               <div className="ccr-mono mt-1.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px] text-[#9baab7]">
                 <span className="inline-flex min-w-0 items-center gap-1 truncate">
                   <GitBranch className="h-3.5 w-3.5 shrink-0 text-[#7d8f9e]" />
@@ -1392,16 +1214,6 @@ export const MessagesPage: React.FC<Props> = ({
                 <span className="ccr-hide-sm">
                   {fmtTokens(activeSession.usage.total_tokens)} tokens
                 </span>
-                {!activeSession.can_jump && (
-                  <button
-                    type="button"
-                    onClick={() => setTerminalMenuOpen(true)}
-                    className="text-[12.5px] text-[#9baab7] underline decoration-[#485764] underline-offset-2 hover:text-white"
-                    title={activeSession.jump_reason}
-                  >
-                    只读 · 查看原因
-                  </button>
-                )}
                 {streamDisconnected && (
                   <span className="text-[12px] text-[#ffba64]">· 实时流重连中…</span>
                 )}
@@ -1478,7 +1290,6 @@ export const MessagesPage: React.FC<Props> = ({
 
                         {turn.assistantMsgs.map((msg) => {
                           const compositeId = `${msg.message_id}:${msg.ordinal}`
-                          const noteKey = `${activeSession.provider}:${activeSession.session_id}:${msg.message_id}`
                           const isLatestAssistant = compositeId === latestAssistantId
                           const showRealWaitingGate = isLatestAssistant && liveStatus === 'waiting'
                           return (
@@ -1536,15 +1347,6 @@ export const MessagesPage: React.FC<Props> = ({
 
                               <div className="ccr-msg-end">
                                 <span>{msg.is_complete ? '本轮已完成' : '回复生成中…'}</span>
-                                <button
-                                  type="button"
-                                  data-extract-btn="true"
-                                  onPointerDown={(e) => captureSelectionForMessage(e, noteKey)}
-                                  onClick={() => openSkillExtractForMessage(turn, msg)}
-                                  className="ccr-reader-act"
-                                >
-                                  <Sparkles className="h-3.5 w-3.5" /> 提炼 Skill
-                                </button>
                               </div>
                             </article>
                           )
@@ -1744,8 +1546,6 @@ export const MessagesPage: React.FC<Props> = ({
           </div>
         )}
       </section>
-
-      <SkillExtractModal request={extractReq} onClose={() => setExtractReq(null)} />
     </div>
   )
 }

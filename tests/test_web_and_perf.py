@@ -1,4 +1,4 @@
-"""测试 T08 (Web+TUI 共享已读) 与 T17 (大型日志 5MB + 大量会话性能基准) 及 Web API 全端点。"""
+"""测试 T08 (Web+CLI 共享已读) 与 T17 (大型日志 5MB + 大量会话性能基准) 及 Web API 全端点。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from ccdash.web.api import create_app
 from conftest import DummyTmux, write_jsonl
 
 
-def test_web_api_and_shared_read_state_with_tui(isolated_config):
+def test_web_api_and_shared_read_state_with_cli(isolated_config):
     now_ms = int(time.time() * 1000)
     sid = "web-sync-sid-1"
     write_jsonl(
@@ -37,7 +37,7 @@ def test_web_api_and_shared_read_state_with_tui(isolated_config):
     assert len(mresp["messages"]) == 2
     assert svc.refresh()[0].is_unread is True
 
-    # Web 显式确认已读 -> 独立 TUI 服务实例立刻可见已读！
+    # Web 显式确认已读 -> 独立 CLI 服务实例立刻可见已读！
     r = client.post(
         f"/api/sessions/claude/{sid}/read",
         json={"message_id": "a1", "timestamp_ms": now_ms - 1000, "ordinal": 2, "source": "web:messages_confirm"},
@@ -47,7 +47,6 @@ def test_web_api_and_shared_read_state_with_tui(isolated_config):
     assert tui_svc.refresh()[0].is_unread is False
 
     # Doctor & Analytics 端点正常返回
-    assert client.get("/api/doctor").status_code == 200
     assert client.get("/api/analytics").json()["overview"]["today_tokens"] == 620
 
 

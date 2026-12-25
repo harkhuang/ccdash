@@ -3,34 +3,22 @@ import {
   Activity,
   BarChart3,
   ChevronDown,
-  FolderGit2,
-  Inbox,
-  LayoutDashboard,
   ListTree,
   MessageSquareText,
   RefreshCw,
-  Stethoscope,
   Terminal,
-  X,
 } from 'lucide-react'
 import { fetchBootstrap, fmtTokens } from './api'
 import type { BootstrapPayload, NavPage, Session } from './types'
-import { DiagnosticsPage } from './components/DiagnosticsPage'
-import { InboxPage } from './components/InboxPage'
 import { MessagesPage } from './components/MessagesPage'
-import { OverviewPage } from './components/OverviewPage'
-import { ProjectsPage } from './components/ProjectsPage'
 import { SessionsPage } from './components/SessionsPage'
-import { CopyCommandBar, ProviderBadge, StatusBadge } from './components/StatusBadge'
 import { UsagePage } from './components/UsagePage'
 
 export default function App() {
-  const [page, setPage] = useState<NavPage>('overview')
+  const [page, setPage] = useState<NavPage>('sessions')
   const [data, setData] = useState<BootstrapPayload | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null)
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
-  const [inspectSession, setInspectSession] = useState<Session | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
   const [sseDisconnectedOnce, setSseDisconnectedOnce] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -105,11 +93,6 @@ export default function App() {
     setPage('messages')
   }
 
-  const openProject = (projectKey: string) => {
-    setSelectedProjectKey(projectKey)
-    setPage('projects')
-  }
-
   const navItems: Array<{
     id: NavPage
     label: string
@@ -117,16 +100,7 @@ export default function App() {
     icon: React.ComponentType<{ className?: string }>
     badge?: number
   }> = [
-    { id: 'overview', label: 'Overview 总览', shortLabel: '总览', icon: LayoutDashboard },
-    { id: 'projects', label: 'Projects 工程', shortLabel: '工程', icon: FolderGit2 },
     { id: 'sessions', label: 'Sessions 会话', shortLabel: '会话', icon: ListTree, badge: data?.overview.online_sessions },
-    {
-      id: 'inbox',
-      label: 'Inbox 待处理',
-      shortLabel: '待处理',
-      icon: Inbox,
-      badge: (data?.overview.waiting_count || 0) + (data?.overview.unread_count || 0),
-    },
     {
       id: 'messages',
       label: 'Messages 消息中心',
@@ -135,7 +109,6 @@ export default function App() {
       badge: data?.overview.unread_count,
     },
     { id: 'usage', label: 'Usage 用量分析', shortLabel: '用量', icon: BarChart3 },
-    { id: 'diagnostics', label: 'Diagnostics 诊断', shortLabel: '诊断', icon: Stethoscope },
   ]
 
   const isMessagesMode = page === 'messages'
@@ -157,7 +130,7 @@ export default function App() {
             </div>
             <div>
               <div className="text-sm font-bold tracking-tight text-white">CCDash</div>
-              <div className="text-[10px] text-slate-500">AI 多 Agent 总控工作台</div>
+              <div className="text-[10px] text-slate-500">Claude / Codex 会话共享</div>
             </div>
           </div>
 
@@ -183,7 +156,7 @@ export default function App() {
                   {item.badge !== undefined && item.badge > 0 && (
                     <span
                       className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                        item.id === 'inbox' || item.id === 'messages'
+                        item.id === 'messages'
                           ? 'bg-orange-500/20 text-orange-300'
                           : 'bg-slate-800 text-slate-300'
                       }`}
@@ -211,9 +184,9 @@ export default function App() {
         <header className="relative flex h-[50px] shrink-0 items-center gap-3 border-b border-[#283139] bg-[#11161b] px-4">
           <button
             type="button"
-            onClick={() => navigateTo('overview')}
+            onClick={() => navigateTo('sessions')}
             className="ccr-mono inline-flex items-center gap-2 text-[17px] font-bold tracking-tight text-[#e1e8ed] hover:text-white"
-            title="返回 CCDash 总览"
+            title="返回会话列表"
           >
             <Terminal className="h-5 w-5 text-[#58e1c3]" />
             <span>ccdash</span>
@@ -237,7 +210,7 @@ export default function App() {
                   }`}
                 >
                   <span>{item.shortLabel}</span>
-                  {item.badge !== undefined && item.badge > 0 && (item.id === 'messages' || item.id === 'inbox') && (
+                  {item.badge !== undefined && item.badge > 0 && (item.id === 'messages') && (
                     <span className="ccr-mono rounded bg-[#3a2b1a] px-1 text-[11px] text-[#ffba64]">
                       {item.badge}
                     </span>
@@ -315,7 +288,7 @@ export default function App() {
               </span>
               {data && (
                 <span className="hidden font-mono text-[11px] text-slate-500 md:inline">
-                  今日 {fmtTokens(data.overview.today_tokens)} · 工作 {data.overview.working_count} · 等待 {data.overview.waiting_count} · 未读 {data.overview.unread_count}
+                  今日 {fmtTokens(data.overview.today_tokens)} · 未读 {data.overview.unread_count}
                 </span>
               )}
             </div>
@@ -369,37 +342,7 @@ export default function App() {
             <div className="py-20 text-center text-xs text-slate-500">正在同步远端 Claude / Codex / Agy 会话数据...</div>
           ) : (
             <>
-              {page === 'overview' && (
-                <OverviewPage
-                  data={data}
-                  onOpenMessages={openMessages}
-                  onSelectProject={openProject}
-                  onInspectSession={setInspectSession}
-                />
-              )}
-              {page === 'projects' && (
-                <ProjectsPage
-                  projects={data.projects}
-                  sessions={data.sessions}
-                  initialProjectKey={selectedProjectKey}
-                  onOpenMessages={openMessages}
-                  onInspectSession={setInspectSession}
-                />
-              )}
-              {page === 'sessions' && (
-                <SessionsPage
-                  sessions={data.sessions}
-                  onOpenMessages={openMessages}
-                  onInspectSession={setInspectSession}
-                />
-              )}
-              {page === 'inbox' && (
-                <InboxPage
-                  sessions={data.sessions}
-                  onOpenMessages={openMessages}
-                  onRefresh={loadBootstrap}
-                />
-              )}
+              {page === 'sessions' && <SessionsPage sessions={data.sessions} onOpenMessages={openMessages} />}
               {page === 'messages' && (
                 <MessagesPage
                   projects={data.projects}
@@ -407,108 +350,17 @@ export default function App() {
                   selectedSessionKey={selectedSessionKey}
                   onSelectSession={setSelectedSessionKey}
                   onReadUpdated={loadBootstrap}
-                  onInspectSession={setInspectSession}
                   onRegisterLeaveAck={(fn) => {
                     messagesLeaveAckRef.current = fn
                   }}
                 />
               )}
               {page === 'usage' && <UsagePage data={data} projects={data.projects} />}
-              {page === 'diagnostics' && <DiagnosticsPage />}
             </>
           )}
         </main>
       </div>
 
-      {/* 会话详情与诊断抽屉（打开不标已读） */}
-      {inspectSession && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" onClick={() => setInspectSession(null)}>
-          <div
-            className="flex h-full w-full max-w-lg flex-col border-l border-slate-800 bg-[#0d1421] p-5 text-xs shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <ProviderBadge provider={inspectSession.provider} />
-                <span className="text-sm font-bold text-white">{inspectSession.project_name}</span>
-                <StatusBadge status={inspectSession.status} />
-              </div>
-              <button type="button" onClick={() => setInspectSession(null)} className="text-slate-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 flex-1 space-y-3 overflow-y-auto">
-              <CopyCommandBar
-                command={inspectSession.entry.powershell_command}
-                label={inspectSession.can_jump ? '进入原始终端命令' : '只读会话说明'}
-                note={inspectSession.entry.note}
-              />
-              <div className="space-y-2 rounded border border-slate-800 bg-[#0b101b] p-3">
-                <div><span className="text-slate-500">完整 SID：</span><code className="font-mono text-slate-200">{inspectSession.session_id}</code></div>
-                <div><span className="text-slate-500">工程路径：</span><span className="font-mono text-slate-300">{inspectSession.cwd}</span></div>
-                <div><span className="text-slate-500">Git 分支：</span><span className="font-mono text-slate-300">{inspectSession.git_branch || '-'}</span></div>
-                <div><span className="text-slate-500">状态原因：</span><span className="text-slate-200">{inspectSession.status_reason}</span></div>
-                <div><span className="text-slate-500">跳转核验：</span><span className="text-slate-200">{inspectSession.jump_reason}</span></div>
-                {inspectSession.runtime && (
-                  <div>
-                    <span className="text-slate-500">进程身份：</span>
-                    <span className="font-mono text-slate-300">
-                      PID={inspectSession.runtime.pid} · procStart={inspectSession.runtime.proc_start} · TTY={inspectSession.runtime.tty || '无'}
-                    </span>
-                  </div>
-                )}
-                {inspectSession.terminal.tmux_pane && (
-                  <div>
-                    <span className="text-slate-500">tmux 绑定：</span>
-                    <span className="font-mono text-emerald-300">
-                      -L {inspectSession.terminal.tmux_socket} / {inspectSession.terminal.tmux_session} / {inspectSession.terminal.tmux_pane} ({inspectSession.terminal.pane_tty})
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-1.5 rounded border border-slate-800 bg-[#0b101b] p-3">
-                <div className="font-semibold text-cyan-300">Token 用量与统计口径</div>
-                <div className="grid grid-cols-2 gap-1.5 font-mono">
-                  <div>Total: {fmtTokens(inspectSession.usage.total_tokens)}</div>
-                  <div>请求: {inspectSession.usage.requests}</div>
-                  <div>Input: {fmtTokens(inspectSession.usage.input_tokens)}</div>
-                  <div>Output: {fmtTokens(inspectSession.usage.output_tokens)}</div>
-                  <div>Cache Read: {fmtTokens(inspectSession.usage.cache_read_tokens)}</div>
-                  <div>Cache Write: {fmtTokens(inspectSession.usage.cache_write_tokens)}</div>
-                </div>
-                <div className="pt-1 text-[11px] text-slate-500">{inspectSession.usage.accounting_note}</div>
-              </div>
-
-              {inspectSession.anomalies.length > 0 && (
-                <div className="rounded border border-amber-500/30 bg-amber-950/20 p-3 text-amber-200">
-                  <div className="font-semibold">异常消耗 / 重复读取提示</div>
-                  <ul className="mt-1 list-disc pl-4">
-                    {inspectSession.anomalies.map((a, i) => (
-                      <li key={i}>{a}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-
-            <div className="mt-3 flex justify-end gap-2 border-t border-slate-800 pt-3">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = inspectSession
-                  setInspectSession(null)
-                  openMessages(target)
-                }}
-                className="rounded bg-cyan-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-cyan-400"
-              >
-                打开实时消息页
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

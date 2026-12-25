@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Check, Copy, Terminal } from 'lucide-react'
+import { Check, Terminal } from 'lucide-react'
 import type { Provider, RuntimeStatus, Session } from '../types'
 
 const STATUS_CFG: Record<RuntimeStatus, { label: string; cls: string; dot: string }> = {
@@ -96,7 +96,7 @@ export const ActionCapabilityButton: React.FC<{
       setCopied(true)
       setTimeout(() => setCopied(false), 1800)
     } catch {
-      window.prompt('复制 PowerShell 进入命令:', session.entry.powershell_command)
+      window.prompt('复制进入命令:', session.entry.powershell_command)
     }
   }
 
@@ -105,11 +105,11 @@ export const ActionCapabilityButton: React.FC<{
       <button
         type="button"
         onClick={handleCopy}
-        title={`点击复制 PowerShell 原终端进入命令:\n${session.entry.powershell_command}`}
+        title={`点击复制进入命令:\n${session.entry.powershell_command}`}
         className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
       >
         {copied ? <Check className="h-3 w-3" /> : <Terminal className="h-3 w-3" />}
-        {copied ? '已复制命令' : compact ? '[进入]' : '[进入 · 复制命令]'}
+        {copied ? '已复制命令' : compact ? '已共享' : '已共享 · 复制进入命令'}
       </button>
     )
   }
@@ -124,42 +124,7 @@ export const ActionCapabilityButton: React.FC<{
       title={session.jump_reason}
       className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-xs text-slate-300 transition hover:bg-slate-700"
     >
-      [只读]
+      未共享
     </button>
-  )
-}
-
-export const CopyCommandBar: React.FC<{ command: string; label?: string; note?: string }> = ({
-  command,
-  label = 'PowerShell 终端命令',
-  note,
-}) => {
-  const [copied, setCopied] = useState(false)
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(command)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch {
-      window.prompt('复制命令:', command)
-    }
-  }
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#0b101b] px-3 py-2 text-xs">
-      <div className="min-w-0 flex-1">
-        <div className="text-[11px] text-slate-400">{label}{note ? ` · ${note}` : ''}</div>
-        <div className="max-w-full overflow-x-auto">
-          <code className="block whitespace-nowrap font-mono text-emerald-300">{command}</code>
-        </div>
-      </div>
-      <button
-        type="button"
-        onClick={copy}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
-      >
-        {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-        {copied ? '已复制' : '复制'}
-      </button>
-    </div>
   )
 }

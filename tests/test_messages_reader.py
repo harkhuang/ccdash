@@ -117,16 +117,11 @@ def _make_dataset(tmp_path: Path):
         home_dir=home,
         data_dir=data,
         db_path=data / "ccdash.sqlite",
-        managed_dir=data / "managed",
-        jump_log_path=data / "jump.log",
         claude_dir=claude_dir,
         codex_dir=codex_dir,
         tmux_socket="ccdash-test-reader",
-        desk_session_name="ccdash-desk",
         web_host="127.0.0.1",
         web_port=18899,
-        refresh_interval_ms=1500,
-        message_poll_ms=500,
     )
     procs = [
         ProcInfo(pid=30001, ppid=1, state="S", proc_start="70001", tty="/dev/pts/30", cwd="/workspace/Atlas", cmdline="claude", argv=["claude"]),

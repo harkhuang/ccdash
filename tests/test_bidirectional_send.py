@@ -271,16 +271,11 @@ def _setup_mock_env(tmp_path: Path):
         home_dir=home,
         data_dir=data,
         db_path=data / "ccdash.sqlite",
-        managed_dir=data / "managed",
-        jump_log_path=data / "jump.log",
         claude_dir=claude_dir,
         codex_dir=codex_dir,
         tmux_socket="ccdash-mock-send",
-        desk_session_name="ccdash-desk",
         web_host="127.0.0.1",
         web_port=18895,
-        refresh_interval_ms=1500,
-        message_poll_ms=500,
     )
     svc = CCDashService(
         cfg,
@@ -587,16 +582,11 @@ def test_real_tmux_e2e_claude_codex_multiline_isolation_3_rounds_and_close_web(t
         home_dir=home,
         data_dir=data,
         db_path=data / "ccdash.sqlite",
-        managed_dir=data / "managed",
-        jump_log_path=data / "jump.log",
         claude_dir=claude_dir,
         codex_dir=codex_dir,
         tmux_socket=sock,
-        desk_session_name="ccdash-desk",
         web_host="127.0.0.1",
         web_port=18896,
-        refresh_interval_ms=1000,
-        message_poll_ms=500,
     )
     tmux = TmuxController(cfg)
 

@@ -1,12 +1,10 @@
-"""tmux 控制平面（专用 socket `-L ccdash`，隔离共享 DASH、来源随事件传递、独立 F12 返回）。"""
+"""tmux 控制平面：专用 socket `-L ccdash`，供命令行与 Web 共享同一个原生 agent 终端。"""
 
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -45,11 +43,10 @@ class TmuxController:
     def __init__(self, config: CCDashConfig):
         self.config = config
         self.socket = config.tmux_socket
-        self.desk_session = config.desk_session_name
 
     def _base_cmd(self) -> list[str]:
         tmux_bin = shutil.which("tmux") or "tmux"
-        return [tmux_bin, "-L", self.socket]
+        return [tmux_bin, "-L", self.socket, "-f", "/dev/null"]
 
     def run(self, args: list[str], *, check: bool = False, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
         cmd = self._base_cmd() + args
@@ -145,187 +142,25 @@ class TmuxController:
             )
         return out
 
-    def configure_server_bindings(self) -> None:
-        """在专用 `-L <socket>` server 内安装安全守卫绑定：
-        1. 仅在 session == desk_session 时截获大写 J/N 与鼠标事件，并将 #{client_tty} 与坐标原子打包发送给 DASH。
-        2. 非 DASH 会话（Claude/Codex/shell）保持 100% 原生输入，不注入控制序列、不截获 j/n/中文/多行/滚轮。
-        3. F12 仅将发起按键的 #{client_tty} 切回共享 DASH，不影响其他终端。
-        """
-        desk = self.desk_session
-        py = shlex.quote(sys.executable)
-        sock_env = f"CCDASH_TMUX_SOCKET={shlex.quote(self.socket)} CCDASH_DESK_SESSION={shlex.quote(desk)}"
-        if os.environ.get("CCDASH_DATA_DIR"):
-            sock_env += f" CCDASH_DATA_DIR={shlex.quote(os.environ['CCDASH_DATA_DIR'])}"
-        if os.environ.get("CCDASH_CLAUDE_DIR"):
-            sock_env += f" CCDASH_CLAUDE_DIR={shlex.quote(os.environ['CCDASH_CLAUDE_DIR'])}"
-        if os.environ.get("CCDASH_CODEX_DIR"):
-            sock_env += f" CCDASH_CODEX_DIR={shlex.quote(os.environ['CCDASH_CODEX_DIR'])}"
-        if os.environ.get("CCDASH_AGY_DIR"):
-            sock_env += f" CCDASH_AGY_DIR={shlex.quote(os.environ['CCDASH_AGY_DIR'])}"
-
-        # 基础服务器选项（不修改 detach-on-destroy）
+    def configure_server(self) -> None:
+        """对专用 server 设置“尽量原生”的选项（只作用于 -L <socket>，不碰用户全局 tmux）。"""
         for opt in (
+            ["set-option", "-g", "status", "off"],
             ["set-option", "-g", "mouse", "on"],
             ["set-option", "-g", "escape-time", "10"],
             ["set-option", "-g", "focus-events", "on"],
             ["set-option", "-g", "allow-passthrough", "on"],
-            ["set-option", "-g", "status-style", "bg=#0f172a,fg=#94a3b8"],
-            ["set-option", "-g", "status-left", "#[bg=#10b981,fg=#020617,bold] CCDash #[default] #S "],
-            ["set-option", "-g", "status-right", " F12 返回共享看板 | %H:%M "],
+            ["set-option", "-g", "history-limit", "50000"],
+            ["set-option", "-g", "extended-keys", "on"],
+            ["set-option", "-ga", "terminal-features", ",*:RGB"],
         ):
             self.run(opt)
-
-        # F12：仅切回发起 client，不覆盖其他终端，DASH 缺失时明确提示
-        f12_cmd = f"{sock_env} {py} -m ccdash.cli _tmux-return '#{{client_tty}}'"
-        self.run(["bind-key", "-n", "F12", "run-shell", "-b", f12_cmd])
-
-        # 守卫绑定：仅当 #{session_name} == desk 时向 DASH 发送原子来源+事件封包
-        # 封包格式：\x1b]777;ccdash;<kind>;<client_tty>;<arg1>;<arg2>\x07
-        cond = f"#{{==:#{{session_name}},{desk}}}"
-        for key in ("J", "N"):
-            self.run(
-                [
-                    "bind-key",
-                    "-T",
-                    "root",
-                    key,
-                    "if-shell",
-                    "-F",
-                    cond,
-                    f"send-keys -l '\x1b]777;ccdash;k;#{{client_tty}};{key};0\x07'",
-                    f"send-keys '{key}'",
-                ]
-            )
-
-        # 鼠标按下/抬起/滚轮：直接内联 #{client_tty} + #{mouse_x} + #{mouse_y}，单条原子送达，彻底消除分步竞态！
-        mouse_bindings = [
-            ("MouseDown1Pane", "md", "select-pane -t = ; send-keys -M"),
-            ("MouseUp1Pane", "mu", "send-keys -M"),
-            ("WheelUpPane", "wu", "if-shell -F '#{mouse_any_flag}' 'send-keys -M' 'copy-mode -e; send-keys -M'"),
-            ("WheelDownPane", "wd", "send-keys -M"),
-        ]
-        for tmux_ev, code, fallback in mouse_bindings:
-            self.run(
-                [
-                    "bind-key",
-                    "-T",
-                    "root",
-                    tmux_ev,
-                    "if-shell",
-                    "-F",
-                    cond,
-                    f"send-keys -l '\x1b]777;ccdash;{code};#{{client_tty}};#{{mouse_x}};#{{mouse_y}}\x07'",
-                    fallback,
-                ]
-            )
-
-    def _build_tui_command(self) -> str:
-        py = shlex.quote(sys.executable)
-        env_parts = [
-            f"CCDASH_TMUX_SOCKET={shlex.quote(self.socket)}",
-            f"CCDASH_DESK_SESSION={shlex.quote(self.desk_session)}",
-            "TERM=xterm-256color",
-        ]
-        for key in (
-            "CCDASH_USER_HOME",
-            "CCDASH_DATA_DIR",
-            "CCDASH_CLAUDE_DIR",
-            "CCDASH_CODEX_DIR",
-            "CCDASH_AGY_DIR",
-            "CCDASH_WEB_HOST",
-            "CCDASH_WEB_PORT",
-            "CCDASH_REFRESH_MS",
-            "CCDASH_MESSAGE_POLL_MS",
-            "PYTHONPATH",
-        ):
-            if os.environ.get(key):
-                env_parts.append(f"{key}={shlex.quote(os.environ[key])}")
-        return f"env {' '.join(env_parts)} {py} -m ccdash.cli tui"
-
-    def ensure_desk_session(self, *, custom_command: Optional[str] = None) -> tuple[bool, str]:
-        """幂等且并发安全地确保共享 DASH 会话存在，不重建工程会话。
-
-        返回 (created_new, message)。
-        """
-        exists, err = self.has_session(self.desk_session)
-        if err:
-            raise TmuxError(f"检查共享看板失败: {err}")
-        if exists:
-            self.configure_server_bindings()
-            return False, f"复用已有共享看板 {self.desk_session}"
-
-        cmd = custom_command or self._build_tui_command()
-        proc = self.run(
-            ["new-session", "-d", "-s", self.desk_session, "-n", "DASH", cmd]
-        )
-        if proc.returncode != 0:
-            stderr = (proc.stderr or proc.stdout or "").strip()
-            # 并发创建竞态复查：若另一终端刚好创建了 duplicate session，则复核复用
-            if "duplicate session" in stderr.lower():
-                exists2, err2 = self.has_session(self.desk_session)
-                if exists2:
-                    self.configure_server_bindings()
-                    return False, f"并发复查命中已有共享看板 {self.desk_session}"
-                raise TmuxError(f"并发创建复查失败: {err2 or stderr}")
-            raise TmuxError(f"创建共享看板失败: {stderr}")
-
-        self.configure_server_bindings()
-        return True, f"已创建共享看板 {self.desk_session}"
 
     def is_inside_same_server(self) -> bool:
         tmux_env = os.environ.get("TMUX", "")
         if not tmux_env:
             return False
-        sock_path = tmux_env.split(",")[0]
-        return os.path.basename(sock_path) == self.socket
-
-    def attach_or_switch_desk(self) -> int:
-        """进入共享 DASH：在同 server 内仅切换当前 client，否则 attach 到共享 DASH。"""
-        self.ensure_desk_session()
-        if self.is_inside_same_server():
-            proc = self.run(["switch-client", "-t", f"={self.desk_session}"])
-            if proc.returncode != 0:
-                raise TmuxError((proc.stderr or proc.stdout or "switch-client 失败").strip())
-            return 0
-        cmd = self._base_cmd() + ["attach-session", "-t", f"={self.desk_session}"]
-        os.execvp(cmd[0], cmd)
-        return 0  # unreachable
-
-    def return_client_to_desk(self, client_tty: str) -> tuple[bool, str]:
-        """F12 独立返回：仅将发起的 client_tty 切回共享 DASH，不影响其他终端。"""
-        client_tty = (client_tty or "").strip()
-        if not client_tty:
-            return False, "缺少发起终端标识 (client_tty)"
-        clients = self.list_clients()
-        if client_tty not in clients:
-            return False, f"发起终端 {client_tty} 未连接到当前 tmux({self.socket})"
-
-        exists, err = self.has_session(self.desk_session)
-        if err:
-            self.display_message(client_tty, f"CCDash: 检查看板异常: {err}")
-            return False, err
-        if not exists:
-            msg = f"CCDash: 共享看板未运行，请执行 ccdash 重新打开（不误切其他工程）"
-            self.display_message(client_tty, msg)
-            return False, msg
-
-        proc = self.run(["switch-client", "-c", client_tty, "-t", f"={self.desk_session}"])
-        if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout or "switch-client 失败").strip()
-            self.display_message(client_tty, f"CCDash: 返回看板失败: {err_msg}")
-            return False, err_msg
-
-        # 回读核验：仅验证该 client 确实回到 DASH
-        clients_after = self.list_clients()
-        cinfo = clients_after.get(client_tty)
-        if not cinfo or cinfo.client_session != self.desk_session:
-            msg = "CCDash: 返回看板回读核验未通过"
-            self.display_message(client_tty, msg)
-            return False, msg
-        return True, f"{client_tty} 已返回共享看板 {self.desk_session}"
-
-    def display_message(self, client_tty: str, message: str) -> None:
-        self.run(["display-message", "-c", client_tty, message])
+        return os.path.basename(tmux_env.split(",")[0]) == self.socket
 
     def capture_pane(self, pane_id: str, *, include_ansi: bool = True, lines: int = 40) -> Optional[str]:
         """抓取指定 pane 当前可见屏幕（含可选 ANSI 颜色序列，用于精确区分 placeholder 与未提交草稿）。"""

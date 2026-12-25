@@ -1,6 +1,5 @@
 import type {
   BootstrapPayload,
-  DoctorReport,
   MessageDispatch,
   MessageItem,
   SendCapability,
@@ -137,12 +136,6 @@ export async function fetchAnalytics(params: { project_key?: string; provider?: 
   if (params.provider) q.set('provider', params.provider)
   const res = await fetch(`/api/analytics?${q.toString()}`)
   if (!res.ok) throw new Error(`加载统计失败 (${res.status})`)
-  return res.json()
-}
-
-export async function fetchDoctor(): Promise<DoctorReport> {
-  const res = await fetch('/api/doctor')
-  if (!res.ok) throw new Error(`运行自检失败 (${res.status})`)
   return res.json()
 }
 
