@@ -179,6 +179,7 @@ def build_overview_and_trends(
 
     claude_count = sum(1 for s in filtered_sessions if s.provider == Provider.CLAUDE.value)
     codex_count = sum(1 for s in filtered_sessions if s.provider == Provider.CODEX.value)
+    shell_count = sum(1 for s in filtered_sessions if s.provider == Provider.SHELL.value)
     online_count = sum(1 for s in filtered_sessions if s.is_online)
     working_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WORKING)
     waiting_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WAITING)
@@ -199,6 +200,7 @@ def build_overview_and_trends(
             "recent_5m_tokens": recent_5m_tokens,
             "claude_sessions": claude_count,
             "codex_sessions": codex_count,
+            "shell_sessions": shell_count,
             "online_sessions": online_count,
             "working_count": working_count,
             "waiting_count": waiting_count,
@@ -240,6 +242,8 @@ def aggregate_projects(sessions: list[Session]) -> list[Project]:
             p.claude_sessions += 1
         elif s.provider == Provider.CODEX.value:
             p.codex_sessions += 1
+        elif s.provider == Provider.SHELL.value:
+            p.shell_sessions += 1
         if s.status == RuntimeStatus.WORKING:
             p.working_count += 1
         elif s.status == RuntimeStatus.WAITING:

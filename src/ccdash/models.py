@@ -16,6 +16,7 @@ from typing import Any, Optional
 class Provider(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
+    SHELL = "shell"
 
 
 class RuntimeStatus(str, Enum):
@@ -148,6 +149,10 @@ class TerminalBinding:
     pane_pid: Optional[int] = None
     managed: bool = False
     source_kind: str = "unmanaged"  # managed_tmux | direct_tmux | non_tmux | exited | unknown
+    attached_clients: int = 0
+    cli_clients: int = 0
+    web_clients: int = 0
+    peers: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -218,6 +223,9 @@ class Session:
     read_reason: str = ""
     can_jump: bool = False
     jump_reason: str = "非托管或未在专用 tmux 中运行"
+    can_takeover: bool = False
+    takeover_reason: str = ""
+    takeover_requires_strong_confirm: bool = False
 
     # 三种独立状态维度
     status: RuntimeStatus = RuntimeStatus.CLOSED
@@ -284,6 +292,7 @@ class Project:
     online_sessions: int = 0
     claude_sessions: int = 0
     codex_sessions: int = 0
+    shell_sessions: int = 0
     working_count: int = 0
     waiting_count: int = 0
     unread_count: int = 0

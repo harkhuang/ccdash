@@ -66,25 +66,26 @@ export const UnreadBadge: React.FC<{ unread: boolean; onClick?: () => void }> = 
 }
 
 export const ProviderBadge: React.FC<{ provider: Provider }> = ({ provider }) => {
-  const isClaude = provider === 'claude'
+  const cls =
+    provider === 'claude'
+      ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
+      : provider === 'codex'
+        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+        : 'border-indigo-500/35 bg-indigo-500/15 text-indigo-300'
+  const label = provider === 'claude' ? 'Claude' : provider === 'codex' ? 'Codex' : 'Shell'
   return (
-    <span
-      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
-        isClaude
-          ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
-          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-      }`}
-    >
-      {isClaude ? 'Claude' : 'Codex'}
+    <span className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${cls}`}>
+      {label}
     </span>
   )
 }
 
 export const ActionCapabilityButton: React.FC<{
   session: Session
+  onOpenTerminal?: (s: Session) => void
   onOpenMessages?: () => void
   compact?: boolean
-}> = ({ session, onOpenMessages, compact = false }) => {
+}> = ({ session, onOpenTerminal, onOpenMessages, compact = false }) => {
   const [copied, setCopied] = useState(false)
 
   const handleCopy = async (e: React.MouseEvent) => {
@@ -94,21 +95,50 @@ export const ActionCapabilityButton: React.FC<{
       setCopied(true)
       setTimeout(() => setCopied(false), 1800)
     } catch {
-      window.prompt('复制 PowerShell 进入命令:', session.entry.powershell_command)
+      window.prompt('复制 SSH / PowerShell 同屏进入命令:', session.entry.powershell_command)
     }
   }
 
   if (session.can_jump) {
+    const peerCnt = session.terminal?.attached_clients || 0
     return (
-      <button
-        type="button"
-        onClick={handleCopy}
-        title={`点击复制 PowerShell 原终端进入命令:\n${session.entry.powershell_command}`}
-        className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
-      >
-        {copied ? <Check className="h-3 w-3" /> : <Terminal className="h-3 w-3" />}
-        {copied ? '已复制命令' : compact ? '[进入]' : '[进入 · 复制命令]'}
-      </button>
+      <div className="inline-flex items-center gap-1">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            if (onOpenTerminal) {
+              onOpenTerminal(session)
+            } else {
+              handleCopy(e)
+            }
+          }}
+          title={
+            onOpenTerminal
+              ? `直接在网页打开实时共享终端 (${session.terminal.tmux_session || session.session_id})，与本地/SSH 终端画面双向同步`
+              : `点击复制原终端进入命令:\n${session.entry.powershell_command}`
+          }
+          className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+        >
+          <Terminal className="h-3 w-3" />
+          {compact ? '[进入]' : '[进入共享终端]'}
+          {peerCnt > 0 && (
+            <span className="rounded bg-slate-950/25 px-1 font-mono text-[10px] font-extrabold">
+              {peerCnt}端
+            </span>
+          )}
+        </button>
+        {onOpenTerminal && (
+          <button
+            type="button"
+            onClick={handleCopy}
+            title={`复制 SSH 同屏进入命令:\n${session.entry.powershell_command}`}
+            className="inline-flex items-center rounded border border-slate-700/80 bg-slate-800/80 p-1 text-slate-400 transition hover:border-cyan-500/50 hover:text-cyan-300"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          </button>
+        )}
+      </div>
     )
   }
 

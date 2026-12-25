@@ -51,6 +51,8 @@ BTN_ENTER_STYLE = "\x1b[48;2;34;197;94m\x1b[38;2;2;6;23m\x1b[1m"
 BTN_READONLY_STYLE = "\x1b[48;2;51;65;85m\x1b[38;2;203;213;225m"
 # 未读醒目橙色标签
 BADGE_UNREAD_STYLE = "\x1b[48;2;154;52;18m\x1b[38;2;255;237;213m\x1b[1m"
+# 接管按钮（琥珀色）
+BTN_TAKEOVER_STYLE = "\x1b[48;2;217;119;6m\x1b[38;2;2;6;23m\x1b[1m"
 
 
 def display_width(text: str) -> int:
@@ -226,7 +228,7 @@ class _LineBuilder:
 
 @dataclass
 class RenderState:
-    page: str = "home"  # "home" | "project_detail" | "session_detail" | "messages" | "doctor"
+    page: str = "home"  # "home" | "project_detail" | "session_detail" | "messages" | "doctor" | "takeover_confirm"
     focus_section: str = "sessions"  # "projects" | "sessions"
     selected_project_key: Optional[str] = None
     selected_session_key: Optional[str] = None
@@ -246,6 +248,9 @@ class RenderState:
     status_banner: str = ""
     status_banner_is_error: bool = False
     last_visible_completed_msg: Optional[tuple[str, int, int]] = None  # (msg_id, ts_ms, ordinal)
+    pending_takeover_key: Optional[str] = None
+    takeover_confirm_stage: int = 1
+    takeover_return_page: str = "home"
 
 
 class TUIRenderer:
@@ -311,7 +316,9 @@ class TUIRenderer:
         ctx_s = f"{ov['max_context_pct']}%" if ov.get("max_context_pct") is not None else "不可用"
         lb1.put(f" 今日Token:{fmt_tokens(ov.get('today_tokens', 0))} ", style=FG_CYAN + BOLD)
         lb1.put(f" 请求:{ov.get('today_requests', 0)} ", style=FG_TEXT)
-        lb1.put(f" Claude:{ov.get('claude_sessions', 0)} Codex:{ov.get('codex_sessions', 0)} ", style=FG_MUTED)
+        sh_cnt = ov.get("shell_sessions", 0)
+        sh_part = f" Shell:{sh_cnt}" if sh_cnt else ""
+        lb1.put(f" Claude:{ov.get('claude_sessions', 0)} Codex:{ov.get('codex_sessions', 0)}{sh_part} ", style=FG_MUTED)
         lb1.put(f" 工作:{ov.get('working_count', 0)} ", style=FG_GREEN + BOLD)
         lb1.put(f" 等待:{ov.get('waiting_count', 0)} ", style=FG_YELLOW + BOLD)
         lb1.put(f" 未读:{ov.get('unread_count', 0)} ", style=FG_ORANGE + BOLD)
@@ -366,6 +373,16 @@ class TUIRenderer:
                 message_meta=message_meta or {},
                 hitmap=hitmap,
             )
+        elif state.page == "takeover_confirm":
+            self._render_takeover_confirm(
+                lines,
+                start_y=2,
+                body_rows=body_rows,
+                w=w,
+                state=state,
+                all_sessions=all_sessions,
+                hitmap=hitmap,
+            )
         elif state.page == "doctor":
             self._render_doctor(
                 lines,
@@ -394,7 +411,7 @@ class TUIRenderer:
         # 最底行：快捷键提示
         lb_foot = _LineBuilder(h - 1, w, state.page, hitmap, bg=BG_HEADER)
         lb_foot.put(
-            " J:进入  N:下一等待  R:阅读  M:已读  Enter:详情  Tab:切区  /:搜索  s:排序  f:筛选  t:趋势  F12:回看板  Esc:返回  Q:退出 ",
+            " J:进入  N:下一等待  R:阅读  M:已读  T:接管  Enter:详情  Tab:切区  /:搜索  s:排序  f:筛选  t:趋势  F12:回看板  Esc:返回  Q:退出 ",
             style=FG_MUTED,
         )
         lines.append(lb_foot.finish())
@@ -556,9 +573,13 @@ class TUIRenderer:
             lb.put("已读", style=FG_SUBTLE)
         lb.put(" ", style=FG_SUBTLE)
 
-        # 列3：AI 类型（固定 6 宽）
-        prov_lbl = "Claude" if s.provider == "claude" else "Codex "
-        prov_st = FG_CYAN if s.provider == "claude" else FG_GREEN
+        # 列3：终端/AI 类型（固定 6 宽）
+        if s.provider == "claude":
+            prov_lbl, prov_st = "Claude", FG_CYAN
+        elif s.provider == "codex":
+            prov_lbl, prov_st = "Codex ", FG_GREEN
+        else:
+            prov_lbl, prov_st = "Shell ", FG_INDIGO
         lb.put(prov_lbl, style=prov_st)
         lb.put(" ", style=FG_SUBTLE)
 
@@ -775,6 +796,18 @@ class TUIRenderer:
             )
         else:
             lb0.put("[只读]", style=BTN_READONLY_STYLE)
+        if s.can_takeover:
+            lb0.put(" ", style=FG_SUBTLE)
+            lb0.put(
+                "[接管 T]",
+                style=BTN_TAKEOVER_STYLE,
+                hit_section="detail",
+                hit_kind="takeover_btn",
+                target_key=s.stable_key,
+                provider=s.provider,
+                session_id=s.session_id,
+                project_key=s.project_key,
+            )
         lb0.put(" ", style=FG_SUBTLE)
         lb0.put(
             "[打开消息页 R]",
@@ -870,6 +903,18 @@ class TUIRenderer:
             session_id=s.session_id,
             project_key=s.project_key,
         )
+        if s.can_takeover:
+            lb0.put(" ", style=FG_SUBTLE)
+            lb0.put(
+                "[接管 T]",
+                style=BTN_TAKEOVER_STYLE,
+                hit_section="messages",
+                hit_kind="takeover_btn",
+                target_key=s.stable_key,
+                provider=s.provider,
+                session_id=s.session_id,
+                project_key=s.project_key,
+            )
         lines.append(lb0.finish())
         y += 1
 
@@ -948,6 +993,78 @@ class TUIRenderer:
             lb_n.put(" ↓ 有新回复，按 End 查看最新 ", style=FG_YELLOW + BOLD)
             lines.append(lb_n.finish())
 
+    def _render_takeover_confirm(
+        self,
+        lines: list[str],
+        *,
+        start_y: int,
+        body_rows: int,
+        w: int,
+        state: RenderState,
+        all_sessions: list[Session],
+        hitmap: HitMap,
+    ) -> None:
+        y = start_y
+        s = next((x for x in all_sessions if x.stable_key == state.pending_takeover_key), None)
+        stage = max(1, state.takeover_confirm_stage)
+        lb0 = _LineBuilder(y, w, "takeover_confirm", hitmap, bg=BG_PANEL)
+        lb0.put(f" 接管确认 ({'2/2 强确认' if stage >= 2 else '1/2'}) ", style=FG_CYAN + BOLD)
+        if s:
+            lb0.put(f" · {s.provider.upper()} · {s.project_name} ({s.session_id[:12]}) ", style=FG_MUTED)
+        lines.append(lb0.finish())
+        y += 1
+        if not s:
+            lb = _LineBuilder(y, w, "takeover_confirm", hitmap, bg=BG_BASE)
+            lb.put(" 未找到目标会话（可能已退出）", style=FG_RED)
+            lines.append(lb.finish())
+            return
+
+        rows: list[tuple[str, str, str]] = [
+            ("完整 Session ID", s.session_id, FG_TEXT),
+            ("工程路径", s.cwd, FG_TEXT),
+            ("运行状态", f"{STATUS_LABELS_ZH.get(s.status, '未知')} — {s.status_reason}", status_style(s.status)),
+            ("外部进程", f"PID={s.runtime.pid}  procStart={s.runtime.proc_start}  TTY={s.runtime.tty or '无'}" if s.runtime else "无活跃进程", FG_MUTED),
+            ("接管动作", "身份核验 → SIGTERM → 等待(约3s) → SIGKILL → 复核死亡 → 专用 tmux 原生 resume", FG_CYAN),
+            ("安全保证", "任一环节失败立即中止，绝不启动 resume，不误杀无关进程", FG_GREEN),
+        ]
+        if stage >= 2:
+            rows.insert(2, ("强确认警告", "原进程正在工作！接管可能丢失本轮尚未落盘的输出；再次确认才执行。", FG_RED + BOLD))
+
+        for label, val, st in rows:
+            if y >= start_y + body_rows - 1:
+                break
+            lb = _LineBuilder(y, w, "takeover_confirm", hitmap, bg=BG_BASE)
+            lb.put(f"  {pad_width(label, 14)}: ", style=FG_MUTED)
+            lb.put(val, style=st)
+            lines.append(lb.finish())
+            y += 1
+
+        if y < start_y + body_rows:
+            lb_btn = _LineBuilder(y, w, "takeover_confirm", hitmap, bg=BG_BASE)
+            confirm_label = " [再次强确认接管 Enter] " if stage >= 2 else (" [继续强确认 Enter] " if s.takeover_requires_strong_confirm else " [确认接管 Enter] ")
+            lb_btn.put(
+                confirm_label,
+                style=BTN_TAKEOVER_STYLE,
+                hit_section="confirm",
+                hit_kind="takeover_confirm_btn",
+                target_key=s.stable_key,
+                provider=s.provider,
+                session_id=s.session_id,
+                project_key=s.project_key,
+            )
+            lb_btn.put("  ", style=FG_SUBTLE)
+            lb_btn.put(
+                " [取消 Esc] ",
+                style=BTN_READONLY_STYLE,
+                hit_section="confirm",
+                hit_kind="takeover_cancel_btn",
+                target_key=s.stable_key,
+                provider=s.provider,
+                session_id=s.session_id,
+                project_key=s.project_key,
+            )
+            lines.append(lb_btn.finish())
+
     def _render_doctor(
         self,
         lines: list[str],
@@ -971,6 +1088,8 @@ class TUIRenderer:
             f"  OS 进程: Claude={disc.get('os_claude_procs', 0)}  Codex交互={disc.get('os_codex_interactive_procs', 0)}  Codex守护(已过滤)={disc.get('os_codex_daemon_procs_ignored', 0)}",
             f"  发现会话: 总计={disc.get('total_discovered_sessions', 0)} (Claude={disc.get('claude_sessions', 0)}, Codex={disc.get('codex_sessions', 0)})  在线={disc.get('online_sessions', 0)}  可跳={disc.get('jumpable_sessions', 0)}  待关联={disc.get('unlinked_processes', 0)}",
             f"  tmux({tm.get('socket', '-')}): 运行={tm.get('server_running')}  DASH存在={tm.get('desk_exists')}  Panes={tm.get('pane_count', 0)}  Clients={tm.get('client_count', 0)}",
+            f"  tmux 版本: {tm.get('version') or '-'} (要求>={tm.get('min_required', '3.2')}, ok={tm.get('version_ok')})  binary={tm.get('binary') or '-'}",
+            f"  透明托管钩子: {'已安装' if (doctor_report.get('hooks') or {}).get('installed') else '未安装 (ccdash hooks install)'}",
         ]
         for ln in summary_lines:
             if y >= start_y + body_rows:

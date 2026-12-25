@@ -7,10 +7,11 @@ import { ActionCapabilityButton, ProviderBadge, StatusBadge, UnreadBadge } from 
 interface Props {
   sessions: Session[]
   onOpenMessages: (s: Session) => void
+  onOpenTerminal: (s: Session) => void
   onRefresh: () => void
 }
 
-export const InboxPage: React.FC<Props> = ({ sessions, onOpenMessages, onRefresh }) => {
+export const InboxPage: React.FC<Props> = ({ sessions, onOpenMessages, onOpenTerminal, onRefresh }) => {
   const waiting = sessions.filter((s) => s.status === 'waiting')
   const unread = sessions.filter((s) => s.is_unread && s.status !== 'waiting')
   const unlinked = sessions.filter((s) => s.is_unlinked)
@@ -55,7 +56,11 @@ export const InboxPage: React.FC<Props> = ({ sessions, onOpenMessages, onRefresh
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                <ActionCapabilityButton session={s} onOpenMessages={() => onOpenMessages(s)} />
+                <ActionCapabilityButton
+                  session={s}
+                  onOpenTerminal={onOpenTerminal}
+                  onOpenMessages={() => onOpenMessages(s)}
+                />
                 {s.is_unread && (
                   <button
                     type="button"
