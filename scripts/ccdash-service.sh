@@ -77,6 +77,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=$ROOT_DIR
 Environment="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="TERMINFO_DIRS=$HOME/.local/tmux/share/terminfo:/usr/share/terminfo:/lib/terminfo"
 Environment="CCDASH_WEB_HOST=$HOST"
 Environment="CCDASH_WEB_PORT=$PORT"
 Environment="CCDASH_WEB_PASSWORD=$escaped_pwd"
@@ -152,7 +153,7 @@ start_svc() {
   fi
 
   cleanup_legacy_procs
-  CCDASH_WEB_PASSWORD="$PASSWORD" setsid nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
+  TERMINFO_DIRS="$HOME/.local/tmux/share/terminfo:/usr/share/terminfo:/lib/terminfo" CCDASH_WEB_PASSWORD="$PASSWORD" setsid nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
   echo $! > "$PID_FILE"
   if wait_healthy; then
     local auth_note="无密码模式"

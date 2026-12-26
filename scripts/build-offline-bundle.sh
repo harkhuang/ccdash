@@ -64,6 +64,9 @@ while [ -L "$SOURCE" ]; do
 done
 ROOT_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 export CCDASH_WEB_DIST="$ROOT_DIR/web/dist"
+if [ -d "$HOME/.local/tmux/share/terminfo" ]; then
+  export TERMINFO_DIRS="$HOME/.local/tmux/share/terminfo:/usr/share/terminfo:/lib/terminfo"
+fi
 exec "$ROOT_DIR/runtime/python/bin/python3" -m ccdash.cli "$@"
 EOF
 chmod +x "$STAGE_DIR/bin/ccdash"
