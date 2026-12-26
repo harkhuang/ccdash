@@ -49,6 +49,22 @@ class SendMessageRequest(BaseModel):
     client_request_id: str
 
 
+class CreateFolderRequest(BaseModel):
+    name: str
+    session_id: Optional[str] = None
+
+
+class UpdateFolderRequest(BaseModel):
+    name: Optional[str] = None
+    collapsed: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+
+class UpdateSessionMetaRequest(BaseModel):
+    custom_title: Optional[str] = None
+    folder_id: Optional[str] = None
+
+
 def _is_trusted_origin(url_value: str, request_host: str = "") -> bool:
     try:
         parsed = urlparse(url_value)
@@ -111,6 +127,25 @@ def _build_entry_command(sess_dict: dict[str, Any], ssh_target: str) -> dict[str
     }
 
 
+def _load_or_create_write_token(cfg: CCDashConfig) -> str:
+    cfg.ensure_dirs()
+    tok_file = cfg.data_dir / ".web_write_token"
+    try:
+        if tok_file.is_file():
+            val = tok_file.read_text(encoding="utf-8").strip()
+            if len(val) >= 24:
+                return val
+    except OSError:
+        pass
+    val = secrets.token_urlsafe(32)
+    try:
+        tok_file.write_text(val, encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+    except OSError:
+        pass
+    return val
+
+
 def create_app(
     config: Optional[CCDashConfig] = None,
     *,
@@ -121,7 +156,7 @@ def create_app(
     cfg = config or CCDashConfig.from_env()
     svc = service or CCDashService(cfg)
     ssh_target = os.environ.get("CCDASH_SSH_TARGET", f"{getpass.getuser()}@{socket.gethostname()}")
-    api_write_token = write_token or os.environ.get("CCDASH_WEB_WRITE_TOKEN") or secrets.token_urlsafe(32)
+    api_write_token = write_token or os.environ.get("CCDASH_WEB_WRITE_TOKEN") or _load_or_create_write_token(cfg)
 
     app = FastAPI(title="CCDash API", version=__version__)
     app.state.write_token = api_write_token
@@ -136,7 +171,7 @@ def create_app(
             "http://127.0.0.1:5173",
             "http://localhost:5173",
         ],
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "X-CCDash-Token"],
     )
 
@@ -171,12 +206,65 @@ def create_app(
             "daily_7d": analytics["daily_7d"],
             "by_model": analytics["by_model"],
             "accounting_notes": analytics["accounting_notes"],
+            "folders": svc.db.list_folders(),
             "projects": [p.to_dict() for p in svc._last_projects],
             "sessions": [_enrich_session(s, s.to_dict(), live_verify=False) for s in sessions],
             "home_session_keys": [s.stable_key for s in primary],
             "folded_online_keys": [s.stable_key for s in folded],
             "refreshed_at_ms": svc._last_refresh_ms,
         }
+
+    @app.get("/api/folders")
+    def get_folders() -> dict[str, Any]:
+        return {"folders": svc.db.list_folders()}
+
+    @app.post("/api/folders")
+    def create_folder(req: CreateFolderRequest, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        folder = svc.db.create_folder(req.name)
+        if req.session_id:
+            svc.db.upsert_session_preference(
+                Provider.CLAUDE.value,
+                req.session_id,
+                folder_id=folder["folder_id"],
+            )
+        return {"ok": True, "folder": folder, "folders": svc.db.list_folders()}
+
+    @app.patch("/api/folders/{folder_id}")
+    def patch_folder(folder_id: str, req: UpdateFolderRequest, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        updated = svc.db.update_folder(
+            folder_id,
+            name=req.name,
+            collapsed=req.collapsed,
+            sort_order=req.sort_order,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="未找到目标文件夹")
+        return {"ok": True, "folder": updated, "folders": svc.db.list_folders()}
+
+    @app.delete("/api/folders/{folder_id}")
+    def remove_folder(folder_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        svc.db.delete_folder(folder_id)
+        return {"ok": True, "folders": svc.db.list_folders()}
+
+    @app.patch("/api/sessions/{provider}/{session_id}/meta")
+    def patch_session_meta(
+        provider: str,
+        session_id: str,
+        req: UpdateSessionMetaRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        fields_set = getattr(req, "model_fields_set", set())
+        kw: dict[str, Any] = {}
+        if "custom_title" in fields_set:
+            kw["custom_title"] = req.custom_title or ""
+        if "folder_id" in fields_set:
+            kw["folder_id"] = req.folder_id
+        pref = svc.db.upsert_session_preference(provider, session_id, **kw)
+        return {"ok": True, "preference": pref}
 
     @app.get("/api/sessions")
     def list_sessions(
@@ -411,10 +499,11 @@ def create_app(
     def get_analytics(
         project_key: Optional[str] = Query(default=None),
         provider: Optional[str] = Query(default=None),
+        folder_id: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         if not svc._last_sessions:
             svc.refresh(full_history=True)
-        return svc.get_analytics(project_key=project_key, provider=provider)
+        return svc.get_analytics(project_key=project_key, provider=provider, folder_id=folder_id)
 
     @app.get("/api/stream")
     async def sse_stream(
@@ -475,22 +564,25 @@ def create_app(
                             def _poll_global():
                                 sessions = svc.refresh(full_history=True)
                                 analytics = svc.get_analytics()
+                                folders = svc.db.list_folders()
                                 primary, folded = svc.partition_home_sessions(sessions, include_folded=False)
                                 enriched = [_enrich_session(s, s.to_dict(), live_verify=False) for s in sessions]
-                                return sessions, analytics, primary, folded, enriched
+                                return sessions, analytics, folders, primary, folded, enriched
 
-                            sessions, analytics, primary, folded, enriched = await asyncio.to_thread(_poll_global)
+                            sessions, analytics, folders, primary, folded, enriched = await asyncio.to_thread(_poll_global)
                             ov = analytics["overview"]
+                            fld_sig = ",".join(f"{f['folder_id']}:{f['name']}:{int(f['collapsed'])}" for f in folders)
                             snap_sig = (
                                 f"{len(sessions)}:{ov['today_tokens']}:{ov['online_sessions']}:"
-                                f"{ov['working_count']}:{ov['waiting_count']}:{ov['unread_count']}:"
-                                f"{','.join(s['stable_key'] + ':' + s['status'] + ':' + ('1' if s['is_unread'] else '0') + ':' + ('1' if (s.get('send_capability') or {}).get('can_send') else '0') for s in enriched[:40])}"
+                                f"{ov['working_count']}:{ov['waiting_count']}:{ov['unread_count']}:{fld_sig}:"
+                                f"{','.join(s['stable_key'] + ':' + s['status'] + ':' + ('1' if s['is_unread'] else '0') + ':' + (s.get('folder_id') or '') + ':' + (s.get('custom_title') or '') for s in enriched[:60])}"
                             )
                             if snap_sig != last_snap_sig:
                                 last_snap_sig = snap_sig
                                 payload = {
                                     "type": "snapshot",
                                     "overview": ov,
+                                    "folders": folders,
                                     "projects": [p.to_dict() for p in svc._last_projects],
                                     "sessions": enriched,
                                     "home_session_keys": [s.stable_key for s in primary],

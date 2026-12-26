@@ -109,6 +109,15 @@ export interface ReadState {
   updated_by: string
 }
 
+export interface FolderItem {
+  folder_id: string
+  name: string
+  sort_order: number
+  collapsed: boolean
+  created_at_ms: number
+  updated_at_ms: number
+}
+
 export interface Session {
   stable_key: string
   provider: Provider
@@ -118,6 +127,9 @@ export interface Session {
   cwd: string
   git_branch: string | null
   title: string
+  custom_title: string
+  display_name: string
+  folder_id: string | null
   latest_summary: string
   model: string | null
   source_path: string | null
@@ -184,6 +196,8 @@ export interface OverviewStats {
   today_cache_write_tokens: number
   today_requests: number
   today_billed_sessions: number
+  week_tokens?: number
+  week_requests?: number
   recent_5m_tokens: number
   claude_sessions: number
   online_sessions: number
@@ -247,6 +261,7 @@ export interface BootstrapPayload {
   daily_7d: TrendBucket[]
   by_model: ModelUsageRow[]
   accounting_notes: { claude: string }
+  folders: FolderItem[]
   projects: Project[]
   sessions: Session[]
   home_session_keys: string[]

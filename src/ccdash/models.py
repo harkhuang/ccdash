@@ -206,6 +206,9 @@ class Session:
     cwd: str
     git_branch: Optional[str] = None
     title: str = ""
+    custom_title: str = ""
+    display_name: str = ""
+    folder_id: Optional[str] = None
     latest_summary: str = ""
     model: Optional[str] = None
     source_path: Optional[str] = None   # 主 JSONL 路径（若存在）

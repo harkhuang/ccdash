@@ -1,5 +1,6 @@
 import type {
   BootstrapPayload,
+  FolderItem,
   MessageDispatch,
   MessageItem,
   SendCapability,
@@ -130,12 +131,73 @@ export async function markSessionRead(
   if (!res.ok) throw new Error(`标记已读失败 (${res.status})`)
 }
 
-export async function fetchAnalytics(params: { project_key?: string; provider?: string }) {
+export async function fetchAnalytics(params: { project_key?: string; provider?: string; folder_id?: string }) {
   const q = new URLSearchParams()
   if (params.project_key) q.set('project_key', params.project_key)
   if (params.provider) q.set('provider', params.provider)
+  if (params.folder_id) q.set('folder_id', params.folder_id)
   const res = await fetch(`/api/analytics?${q.toString()}`)
   if (!res.ok) throw new Error(`加载统计失败 (${res.status})`)
+  return res.json()
+}
+
+export async function createFolderApi(name: string, sessionId?: string): Promise<{ folder: FolderItem; folders: FolderItem[] }> {
+  const res = await fetch('/api/folders', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CCDash-Token': cachedWriteToken,
+    },
+    body: JSON.stringify({ name, session_id: sessionId ?? null }),
+  })
+  if (!res.ok) throw new Error(`创建文件夹失败 (${res.status})`)
+  return res.json()
+}
+
+export async function updateFolderApi(
+  folderId: string,
+  payload: { name?: string; collapsed?: boolean; sort_order?: number }
+): Promise<{ folder: FolderItem; folders: FolderItem[] }> {
+  const res = await fetch(`/api/folders/${encodeURIComponent(folderId)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CCDash-Token': cachedWriteToken,
+    },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(`更新文件夹失败 (${res.status})`)
+  return res.json()
+}
+
+export async function deleteFolderApi(folderId: string): Promise<{ folders: FolderItem[] }> {
+  const res = await fetch(`/api/folders/${encodeURIComponent(folderId)}`, {
+    method: 'DELETE',
+    headers: {
+      'X-CCDash-Token': cachedWriteToken,
+    },
+  })
+  if (!res.ok) throw new Error(`删除文件夹失败 (${res.status})`)
+  return res.json()
+}
+
+export async function updateSessionMetaApi(
+  provider: string,
+  sessionId: string,
+  payload: { custom_title?: string; folder_id?: string | null }
+): Promise<{ preference: { custom_title: string; folder_id: string | null } }> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/meta`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CCDash-Token': cachedWriteToken,
+      },
+      body: JSON.stringify(payload),
+    }
+  )
+  if (!res.ok) throw new Error(`更新对话信息失败 (${res.status})`)
   return res.json()
 }
 

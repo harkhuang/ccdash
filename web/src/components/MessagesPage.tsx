@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   ArrowDown,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronRight,
   Copy,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
   GitBranch,
   History,
   Loader2,
@@ -14,10 +17,12 @@ import {
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Search,
   Send,
   Sparkles,
   Terminal,
+  Trash2,
   User,
   Wrench,
   X,
@@ -27,11 +32,12 @@ import {
   fmtClock,
   fmtRelativeTime,
   fmtTokens,
-  markSessionRead,
   sendSessionMessage,
 } from '../api'
+import { getSessionDisplayName } from '../App'
 import type {
   DispatchStatus,
+  FolderItem,
   MessageDispatch,
   MessageItem,
   Project,
@@ -45,12 +51,15 @@ import '../styles/reader.css'
 
 interface Props {
   projects: Project[]
+  folders: FolderItem[]
   sessions: Session[]
   selectedSessionKey: string | null
   onSelectSession: (key: string) => void
-  onReadUpdated: () => void
-  /** 注册“离开 Messages 回到其他页面时确认实际已读末尾”的回调 */
-  onRegisterLeaveAck?: (fn: (() => Promise<void>) | null) => void
+  onCreateFolder: (name: string, initialSession?: Session) => Promise<FolderItem | null>
+  onUpdateFolder: (folderId: string, patch: { name?: string; collapsed?: boolean }) => Promise<void>
+  onDeleteFolder: (folderId: string) => Promise<void>
+  onRenameSession: (s: Session, customTitle: string) => Promise<void>
+  onMoveSession: (s: Session, folderId: string | null) => Promise<void>
 }
 
 interface TurnGroup {
@@ -251,19 +260,43 @@ const ReaderToolSummary: React.FC<{ tools: MessageItem['tool_calls'] }> = ({ too
 
 export const MessagesPage: React.FC<Props> = ({
   projects,
+  folders,
   sessions,
   selectedSessionKey,
   onSelectSession,
-  onReadUpdated,
-  onRegisterLeaveAck,
+  onCreateFolder,
+  onUpdateFolder,
+  onDeleteFolder,
+  onRenameSession,
+  onMoveSession,
 }) => {
-  // 筛选状态：全部 / 在线 / 已同步 / 未读 + 搜索 + 工程
+  // 筛选状态：全部 / 在线 / 未读 + 搜索 + 工程
   const [search, setSearch] = useState('')
   const [scopeFilter, setScopeFilter] = useState<SessionScopeFilter>('all')
   const [projectFilter, setProjectFilter] = useState<string>('ALL')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState(false)
   const [viewMode, setViewMode] = useState<'terminal' | 'reader'>('terminal')
+
+  // 文件夹与对话命名/拖拽管理状态
+  const [creatingFolder, setCreatingFolder] = useState(false)
+  const [newFolderName, setNewFolderName] = useState('')
+  const [editingFolderId, setEditingFolderId] = useState<string | null>(null)
+  const [editingFolderText, setEditingFolderText] = useState('')
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null)
+  const [editingSessionKey, setEditingSessionKey] = useState<string | null>(null)
+  const [editingSessionText, setEditingSessionText] = useState('')
+  const [editingHeaderTitle, setEditingHeaderTitle] = useState(false)
+  const [headerTitleText, setHeaderTitleText] = useState('')
+  const [moveMenuKey, setMoveMenuKey] = useState<string | null>(null)
+  const [unfiledCollapsed, setUnfiledCollapsed] = useState(false)
+  const [draggingSessionKey, setDraggingSessionKey] = useState<string | null>(null)
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null)
+
+  const newFolderInputRef = useRef<HTMLInputElement | null>(null)
+  const editFolderInputRef = useRef<HTMLInputElement | null>(null)
+  const editSessionInputRef = useRef<HTMLInputElement | null>(null)
+  const headerTitleInputRef = useRef<HTMLInputElement | null>(null)
 
   // 阅读流状态
   const [messages, setMessages] = useState<MessageItem[]>([])
@@ -346,19 +379,75 @@ export const MessagesPage: React.FC<Props> = ({
       if (scopeFilter === 'online' && !s.is_online) return false
       if (scopeFilter === 'unread' && !s.is_unread && !isSelected) return false
       if (q) {
-        const hay = `${s.project_name} ${s.git_branch || ''} ${s.title} ${s.latest_summary}`.toLowerCase()
+        const disp = getSessionDisplayName(s)
+        const hay = `${disp} ${s.project_name} ${s.git_branch || ''} ${s.title} ${s.latest_summary}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
   }, [sessions, projectFilter, scopeFilter, search, activeSession?.stable_key])
 
-  const nextUnreadSession = useMemo(() => {
-    if (sessions.length === 0) return null
-    const idx = activeSession ? sessions.findIndex((s) => s.stable_key === activeSession.stable_key) : -1
-    const ordered = idx >= 0 ? [...sessions.slice(idx + 1), ...sessions.slice(0, idx)] : sessions
-    return ordered.find((s) => s.is_unread) || null
-  }, [sessions, activeSession])
+  const { folderBuckets, unfiledSessions } = useMemo(() => {
+    const validIds = new Set(folders.map((f) => f.folder_id))
+    const map = new Map<string, Session[]>()
+    for (const f of folders) map.set(f.folder_id, [])
+    const unfiled: Session[] = []
+    for (const s of filteredSessions) {
+      if (s.folder_id && validIds.has(s.folder_id)) {
+        map.get(s.folder_id)!.push(s)
+      } else {
+        unfiled.push(s)
+      }
+    }
+    return { folderBuckets: map, unfiledSessions: unfiled }
+  }, [filteredSessions, folders])
+
+  useEffect(() => {
+    if (creatingFolder) {
+      requestAnimationFrame(() => {
+        newFolderInputRef.current?.focus()
+        newFolderInputRef.current?.select()
+      })
+    }
+  }, [creatingFolder])
+
+  useEffect(() => {
+    if (editingFolderId) {
+      requestAnimationFrame(() => {
+        editFolderInputRef.current?.focus()
+        editFolderInputRef.current?.select()
+      })
+    }
+  }, [editingFolderId])
+
+  useEffect(() => {
+    if (editingSessionKey) {
+      requestAnimationFrame(() => {
+        editSessionInputRef.current?.focus()
+        editSessionInputRef.current?.select()
+      })
+    }
+  }, [editingSessionKey])
+
+  useEffect(() => {
+    if (editingHeaderTitle) {
+      requestAnimationFrame(() => {
+        headerTitleInputRef.current?.focus()
+        headerTitleInputRef.current?.select()
+      })
+    }
+  }, [editingHeaderTitle])
+
+  useEffect(() => {
+    setEditingHeaderTitle(false)
+  }, [activeSession?.stable_key])
+
+  useEffect(() => {
+    if (!moveMenuKey) return
+    const close = () => setMoveMenuKey(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [moveMenuKey])
 
   // 同步当前会话的本地草稿（严格按 provider + full_session_id 隔离）
   useEffect(() => {
@@ -379,73 +468,13 @@ export const MessagesPage: React.FC<Props> = ({
     }
   }, [draft, activeSession?.stable_key])
 
-  /**
-   * 仅计算当前滚动视野内“底边完整展示”的最后一条已完成助手回复（10/11 已读竞态保护）。
-   */
-  const findLastFullyVisibleCompleted = useCallback((): MessageItem | null => {
-    const el = scrollRef.current
-    const curMsgs = messagesRef.current
-    if (!el || curMsgs.length === 0) return null
-    const containerRect = el.getBoundingClientRect()
-    const nodes = el.querySelectorAll<HTMLElement>('[data-msg-ordinal]')
-    let maxOrd = -1
-    nodes.forEach((node) => {
-      const r = node.getBoundingClientRect()
-      if (r.bottom <= containerRect.bottom + 8 && r.bottom >= containerRect.top) {
-        const ord = Number(node.dataset.msgOrdinal || '-1')
-        if (ord > maxOrd) maxOrd = ord
-      }
-    })
-    if (maxOrd < 0) return null
-    const visibleCompleted = curMsgs.filter(
-      (m) => m.role === 'assistant' && m.is_complete && m.ordinal <= maxOrd
-    )
-    return visibleCompleted.length > 0 ? visibleCompleted[visibleCompleted.length - 1] : null
-  }, [])
-
-  const acknowledgeVisibleOnLeave = useCallback(async () => {
-    const sess = activeSessionRef.current
-    const curMsgs = messagesRef.current
-    if (!sess || !sess.is_unread || curMsgs.length === 0) return
-
-    const target = isAtBottomRef.current
-      ? [...curMsgs].reverse().find((m) => m.role === 'assistant' && m.is_complete) ?? null
-      : findLastFullyVisibleCompleted()
-
-    if (!target) return
-    const prevOrd = sess.read_state?.read_ordinal ?? 0
-    if (target.ordinal <= prevOrd && sess.read_state?.read_message_id === target.message_id) {
-      return
-    }
-    try {
-      await markSessionRead(sess.provider, sess.session_id, {
-        message_id: target.message_id,
-        timestamp_ms: target.timestamp_ms,
-        ordinal: target.ordinal,
-        source: isAtBottomRef.current ? 'web:messages_leave_bottom' : 'web:messages_leave_visible',
-      })
-      onReadUpdated()
-    } catch {
-      // ignore network error on leave
-    }
-  }, [findLastFullyVisibleCompleted, onReadUpdated])
-
-  useEffect(() => {
-    onRegisterLeaveAck?.(acknowledgeVisibleOnLeave)
-    return () => onRegisterLeaveAck?.(null)
-  }, [onRegisterLeaveAck, acknowledgeVisibleOnLeave])
-
+  // 点击对话立即切换并标为已读（由 App.tsx selectSessionByKey 0ms 乐观清除未读）
   const switchToSession = useCallback(
-    async (targetKey: string) => {
-      if (targetKey === activeSessionRef.current?.stable_key) {
-        setDrawerOpen(false)
-        return
-      }
-      await acknowledgeVisibleOnLeave()
+    (targetKey: string) => {
       setDrawerOpen(false)
       onSelectSession(targetKey)
     },
-    [acknowledgeVisibleOnLeave, onSelectSession]
+    [onSelectSession]
   )
 
   // 切换会话：立即清空旧正文与旧回执防残影 + 加载消息 + 建立 500ms SSE（同步消息、发送能力与真实回执）
@@ -645,31 +674,8 @@ export const MessagesPage: React.FC<Props> = ({
     }
   }
 
-  const handleConfirmRead = useCallback(async () => {
-    if (!activeSession) return
-    const target = isAtBottomRef.current
-      ? [...messagesRef.current].reverse().find((m) => m.role === 'assistant' && m.is_complete) ?? null
-      : findLastFullyVisibleCompleted()
-
-    if (!target) {
-      showToast('当前视野内尚无完整展示的完成回复')
-      return
-    }
-    await markSessionRead(activeSession.provider, activeSession.session_id, {
-      message_id: target.message_id,
-      timestamp_ms: target.timestamp_ms,
-      ordinal: target.ordinal,
-      source: isAtBottomRef.current ? 'web:messages_confirm_bottom' : 'web:messages_confirm_visible',
-    })
-    showToast(
-      isAtBottomRef.current
-        ? `${activeSession.project_name} 已确认读至最新完成回复`
-        : `已仅确认至当前视野第 #${target.ordinal} 条，下方新回复仍保持未读`
-    )
-    onReadUpdated()
-  }, [activeSession, findLastFullyVisibleCompleted, onReadUpdated, showToast])
-
   useEffect(() => {
+    if (viewMode !== 'reader') return
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
@@ -686,14 +692,11 @@ export const MessagesPage: React.FC<Props> = ({
       } else if (k === 'r') {
         e.preventDefault()
         writerRef.current?.focus()
-      } else if (k === 'm') {
-        e.preventDefault()
-        handleConfirmRead()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [scrollToBottom, hiddenTurnCount, toggleHistory, handleConfirmRead])
+  }, [viewMode, scrollToBottom, hiddenTurnCount, toggleHistory])
 
   // 本地草稿变更与快捷填充（快捷指令只填充输入框，绝不自动提交）
   const handleDraftChange = (value: string) => {
@@ -836,24 +839,311 @@ export const MessagesPage: React.FC<Props> = ({
     return null
   }, [messages])
 
+  const findSessionByKey = (key: string | null) =>
+    key ? sessions.find((s) => s.stable_key === key) || null : null
+
+  const submitCreateFolder = async () => {
+    const name = newFolderName.trim()
+    setCreatingFolder(false)
+    setNewFolderName('')
+    if (!name) return
+    await onCreateFolder(name)
+  }
+
+  const submitRenameFolder = async (folderId: string) => {
+    const clean = editingFolderText.trim()
+    setEditingFolderId(null)
+    if (!clean) return
+    await onUpdateFolder(folderId, { name: clean })
+  }
+
+  const submitRenameSession = async (s: Session) => {
+    const clean = editingSessionText.trim()
+    setEditingSessionKey(null)
+    await onRenameSession(s, clean)
+  }
+
+  const submitHeaderRename = async () => {
+    setEditingHeaderTitle(false)
+    if (!activeSession) return
+    await onRenameSession(activeSession, headerTitleText.trim())
+  }
+
+  const handleDropToFolder = async (e: React.DragEvent, targetFolderId: string | null) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const key = e.dataTransfer.getData('text/ccdash-session-key') || draggingSessionKey
+    setDragOverTarget(null)
+    setDraggingSessionKey(null)
+    const sess = findSessionByKey(key)
+    if (!sess) return
+    await onMoveSession(sess, targetFolderId)
+  }
+
+  const handleDropToNewFolder = async (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const key = e.dataTransfer.getData('text/ccdash-session-key') || draggingSessionKey
+    setDragOverTarget(null)
+    setDraggingSessionKey(null)
+    const sess = findSessionByKey(key)
+    if (!sess) return
+    const created = await onCreateFolder(`${sess.project_name} 分组`, sess)
+    if (created) {
+      setEditingFolderId(created.folder_id)
+      setEditingFolderText(created.name)
+    }
+  }
+
+  const renderRailSessionItem = (s: Session, indented = false) => {
+    const isActive = activeSession?.stable_key === s.stable_key
+    const st = STATUS_META[s.status] ?? STATUS_META.unknown
+    const showStatusTag = st.prominent || s.status === 'idle' || s.status === 'closed'
+    const isEditing = editingSessionKey === s.stable_key
+    const isDragging = draggingSessionKey === s.stable_key
+    const dispName = getSessionDisplayName(s)
+
+    return (
+      <div
+        key={s.stable_key}
+        data-session-key={s.stable_key}
+        draggable={!isEditing}
+        onDragStart={(e) => {
+          if (isEditing) {
+            e.preventDefault()
+            return
+          }
+          setDraggingSessionKey(s.stable_key)
+          e.dataTransfer.effectAllowed = 'move'
+          e.dataTransfer.setData('text/ccdash-session-key', s.stable_key)
+        }}
+        onDragEnd={() => {
+          setDraggingSessionKey(null)
+          setDragOverTarget(null)
+        }}
+        onClick={() => {
+          if (!isEditing) switchToSession(s.stable_key)
+        }}
+        className={`ccr-session group relative cursor-pointer ${isActive ? 'is-active' : ''} ${
+          indented ? '!pl-7' : ''
+        } ${isDragging ? 'opacity-45' : ''}`}
+      >
+        <div className="flex items-center gap-1.5">
+          {isEditing ? (
+            <div
+              className="flex min-w-0 flex-1 items-center gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <input
+                ref={editSessionInputRef}
+                value={editingSessionText}
+                onChange={(e) => setEditingSessionText(e.target.value)}
+                onBlur={() => submitRenameSession(s)}
+                onKeyDown={(e) => {
+                  if ((e.nativeEvent as KeyboardEvent).isComposing) return
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    submitRenameSession(s)
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setEditingSessionKey(null)
+                  }
+                }}
+                placeholder="输入对话名称..."
+                className="min-w-0 flex-1 rounded border border-[#58e1c3] bg-[#080c10] px-1.5 py-0.5 text-[12.5px] text-white focus:outline-none"
+              />
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => submitRenameSession(s)}
+                className="rounded p-0.5 text-[#58e1c3] hover:bg-[#1a2c2e]"
+              >
+                <Check className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <>
+              <strong
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
+                  setEditingSessionKey(s.stable_key)
+                  setEditingSessionText(s.custom_title || dispName)
+                }}
+                title="双击重命名对话；按住拖拽可移入文件夹"
+                className="ccr-proj-name min-w-0 flex-1 truncate text-[13.5px] font-semibold text-[#e5edf3]"
+              >
+                {dispName}
+              </strong>
+
+              <div
+                className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingSessionKey(s.stable_key)
+                    setEditingSessionText(s.custom_title || dispName)
+                  }}
+                  className="rounded p-1 text-[#8fa1b0] hover:bg-[#1f2c36] hover:text-white"
+                  title="重命名对话"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setMoveMenuKey((cur) => (cur === s.stable_key ? null : s.stable_key))
+                  }}
+                  className="rounded p-1 text-[#8fa1b0] hover:bg-[#1f2c36] hover:text-white"
+                  title="移动到文件夹"
+                >
+                  <FolderInput className="h-3 w-3" />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 快捷移动到文件夹浮层 */}
+        {moveMenuKey === s.stable_key && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute right-2 top-8 z-30 w-44 rounded-md border border-[#34424d] bg-[#131b22] p-1 text-[12px] shadow-2xl"
+          >
+            {folders.map((f) => (
+              <button
+                key={f.folder_id}
+                type="button"
+                onClick={() => {
+                  setMoveMenuKey(null)
+                  onMoveSession(s, f.folder_id)
+                }}
+                className={`flex w-full items-center gap-1.5 rounded px-2 py-1 text-left hover:bg-[#202c34] ${
+                  s.folder_id === f.folder_id ? 'text-[#58e1c3]' : 'text-[#d4e0ea]'
+                }`}
+              >
+                <Folder className="h-3 w-3 shrink-0 text-amber-400" />
+                <span className="truncate">{f.name}</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={async () => {
+                setMoveMenuKey(null)
+                const created = await onCreateFolder(`${s.project_name} 分组`, s)
+                if (created) {
+                  setEditingFolderId(created.folder_id)
+                  setEditingFolderText(created.name)
+                }
+              }}
+              className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[#58e1c3] hover:bg-[#202c34]"
+            >
+              <FolderPlus className="h-3 w-3 shrink-0" />
+              <span>新建文件夹并移入</span>
+            </button>
+            {s.folder_id && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMoveMenuKey(null)
+                  onMoveSession(s, null)
+                }}
+                className="mt-0.5 flex w-full items-center gap-1.5 border-t border-[#283139] px-2 py-1 text-left text-[#9baab7] hover:bg-[#202c34] hover:text-white"
+              >
+                <X className="h-3 w-3 shrink-0" />
+                <span>移出文件夹</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[#7f909f]">
+          {s.is_unread && <span className="ccr-tag ccr-tag-unread">新回复</span>}
+          {showStatusTag && <span className={`ccr-tag ${st.cls}`}>{st.label}</span>}
+          <span className="ccr-mono truncate text-[11px]">{s.project_name}</span>
+          <time className="ccr-mono ml-auto shrink-0 text-[11px]">
+            {fmtRelativeTime(s.last_activity_ms)}
+          </time>
+        </div>
+
+        <p className="mt-1 truncate text-[12px] leading-snug text-[#94a6b5]">
+          {s.latest_summary || s.title}
+        </p>
+      </div>
+    )
+  }
+
   const renderSessionRail = (inDrawer: boolean) => (
     <div className="flex h-full min-h-0 flex-col bg-[#10151a]">
-      {/* 左栏顶部：标题 + 全部/在线/可回复/未读筛选 + 搜索 + 提供方/工程筛选 */}
-      <div className="space-y-2 border-b border-[#283139] px-3.5 py-3">
-        <div className="flex items-center gap-2">
-          <b className="ccr-mono text-[14px] tracking-wider text-[#58e1c3]">SESSIONS</b>
-          <span className="ccr-mono text-[12.5px] text-[#8495a5]">{filteredSessions.length}</span>
+      <div className="space-y-2 border-b border-[#283139] px-3 py-2.5">
+        <div className="flex items-center gap-1.5">
+          <b className="text-[13px] font-semibold text-[#dce6ee]">对话分组</b>
+          <span className="ccr-mono text-[12px] text-[#7d8f9f]">{filteredSessions.length}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setCreatingFolder(true)
+              setNewFolderName('新建文件夹')
+            }}
+            className="ml-auto inline-flex items-center gap-1 rounded border border-[#2d4843] bg-[#132926] px-2 py-0.5 text-[11.5px] font-medium text-[#58e1c3] transition hover:bg-[#193834]"
+            title="新建文件夹分组"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>新建文件夹</span>
+          </button>
           {inDrawer && (
             <button
               type="button"
               onClick={() => setDrawerOpen(false)}
               aria-label="关闭会话列表"
-              className="ml-auto rounded p-1 text-[#9baab7] hover:bg-[#202c34] hover:text-white"
+              className="rounded p-1 text-[#9baab7] hover:bg-[#202c34] hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
+
+        {creatingFolder && (
+          <div className="flex items-center gap-1 rounded border border-[#58e1c3]/60 bg-[#0b1216] p-1.5">
+            <input
+              ref={newFolderInputRef}
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.nativeEvent as KeyboardEvent).isComposing) return
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  submitCreateFolder()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setCreatingFolder(false)
+                  setNewFolderName('')
+                }
+              }}
+              placeholder="文件夹名称..."
+              className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[12px] text-white focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={submitCreateFolder}
+              className="rounded bg-[#58e1c3] px-2 py-0.5 text-[11px] font-bold text-[#071312]"
+            >
+              创建
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreatingFolder(false)
+                setNewFolderName('')
+              }}
+              className="rounded p-0.5 text-[#8495a5] hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* 三档简洁筛选：全部 / 在线 / 未读 */}
         <div className="grid grid-cols-3 gap-1 text-[11.5px]" role="group" aria-label="会话范围筛选">
@@ -890,9 +1180,9 @@ export const MessagesPage: React.FC<Props> = ({
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索工程或对话..."
+            placeholder="搜索对话名或内容..."
             aria-label="搜索会话"
-            className="w-full rounded-[5px] border border-[#2c3842] bg-[#0b1015] py-1.5 pl-8 pr-2.5 text-[13px] text-[#e1e8ed] placeholder-[#738494] focus:border-[#58e1c3] focus:outline-none"
+            className="w-full rounded-[5px] border border-[#2c3842] bg-[#0b1015] py-1.5 pl-8 pr-2.5 text-[12.5px] text-[#e1e8ed] placeholder-[#738494] focus:border-[#58e1c3] focus:outline-none"
           />
         </div>
 
@@ -906,70 +1196,234 @@ export const MessagesPage: React.FC<Props> = ({
             <option value="ALL">全部工程 ({projects.length})</option>
             {projects.map((p) => (
               <option key={p.project_key} value={p.project_key}>
-                {p.name}
-                {p.unread_count > 0 ? ` (未读${p.unread_count})` : ` (${p.total_sessions})`}
+                {p.name} ({p.total_sessions})
               </option>
             ))}
           </select>
         </div>
       </div>
 
-      {/* 会话列表 */}
+      {/* 文件夹树 + 未分组对话列表 */}
       <div ref={inDrawer ? undefined : sidebarScrollRef} className="flex-1 overflow-y-auto">
-        {filteredSessions.length === 0 ? (
-          <div className="px-4 py-10 text-center text-[13px] text-[#8495a5]">
-            没有符合条件的会话
-            {(search || scopeFilter !== 'all' || projectFilter !== 'ALL') && (
-              <div className="mt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearch('')
-                    setScopeFilter('all')
-                    setProjectFilter('ALL')
-                  }}
-                  className="ccr-txtbtn"
-                >
-                  重置筛选
-                </button>
-              </div>
-            )}
+        {/* 拖拽对话时浮现的新建文件夹投放框 */}
+        {draggingSessionKey && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'move'
+              if (dragOverTarget !== '__new__') setDragOverTarget('__new__')
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+              if (dragOverTarget === '__new__') setDragOverTarget(null)
+            }}
+            onDrop={handleDropToNewFolder}
+            className={`mx-2.5 my-2 flex items-center justify-center gap-1.5 rounded border border-dashed py-2 text-[12px] transition ${
+              dragOverTarget === '__new__'
+                ? 'border-[#58e1c3] bg-[#14302f] text-[#58e1c3]'
+                : 'border-[#33414d] bg-[#0c1116] text-[#8fa1b0]'
+            }`}
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>拖到此处新建文件夹</span>
           </div>
-        ) : (
-          filteredSessions.slice(0, 150).map((s) => {
-            const isActive = activeSession?.stable_key === s.stable_key
-            const st = STATUS_META[s.status] ?? STATUS_META.unknown
-            const showStatusTag = st.prominent || s.status === 'idle' || s.status === 'closed'
-            return (
-              <button
-                key={s.stable_key}
-                type="button"
-                data-session-key={s.stable_key}
-                aria-current={isActive ? 'true' : undefined}
-                onClick={() => switchToSession(s.stable_key)}
-                className={`ccr-session ${isActive ? 'is-active' : ''}`}
-              >
-                <div className="flex items-center gap-1.5">
-                  <strong className="ccr-proj-name ccr-mono min-w-0 truncate text-[14px] font-semibold text-[#e1e8ed]">
-                    {s.project_name}
-                  </strong>
-                  <time className="ccr-mono ml-auto shrink-0 text-[11.5px] text-[#7f909f]">
-                    {fmtRelativeTime(s.last_activity_ms)}
-                  </time>
-                </div>
-
-                <div className="mt-1.5 flex items-center gap-1.5">
-                  {s.is_unread && <span className="ccr-tag ccr-tag-unread">新回复</span>}
-                  {showStatusTag && <span className={`ccr-tag ${st.cls}`}>{st.label}</span>}
-                </div>
-
-                <p className="mt-1.5 truncate text-[12.5px] leading-snug text-[#a5b5c2]">
-                  {s.latest_summary || s.title}
-                </p>
-              </button>
-            )
-          })
         )}
+
+        {/* 各个文件夹节点 */}
+        {folders.map((folder) => {
+          const items = folderBuckets.get(folder.folder_id) || []
+          const isOver = dragOverTarget === folder.folder_id
+          const isEditingFolder = editingFolderId === folder.folder_id
+          const isCollapsed = folder.collapsed && !search.trim()
+          const hasUnread = items.some((s) => s.is_unread)
+          const hasOnline = items.some((s) => s.is_online)
+
+          return (
+            <div
+              key={folder.folder_id}
+              onDragOver={(e) => {
+                e.preventDefault()
+                e.dataTransfer.dropEffect = 'move'
+                if (dragOverTarget !== folder.folder_id) setDragOverTarget(folder.folder_id)
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                if (dragOverTarget === folder.folder_id) setDragOverTarget(null)
+              }}
+              onDrop={(e) => handleDropToFolder(e, folder.folder_id)}
+              className={`border-b border-[#222b33] transition ${
+                isOver ? 'bg-[#132c29] ring-1 ring-inset ring-[#58e1c3]' : ''
+              }`}
+            >
+              <div
+                onClick={() => {
+                  if (!isEditingFolder) {
+                    onUpdateFolder(folder.folder_id, { collapsed: !folder.collapsed })
+                  }
+                }}
+                className="group flex cursor-pointer items-center gap-1.5 bg-[#131a21] px-3 py-2 hover:bg-[#18212a]"
+              >
+                {isCollapsed ? (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#8495a5]" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8495a5]" />
+                )}
+                {isCollapsed && !isOver ? (
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                )}
+
+                {isEditingFolder ? (
+                  <div
+                    className="flex min-w-0 flex-1 items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      ref={editFolderInputRef}
+                      value={editingFolderText}
+                      onChange={(e) => setEditingFolderText(e.target.value)}
+                      onBlur={() => submitRenameFolder(folder.folder_id)}
+                      onKeyDown={(e) => {
+                        if ((e.nativeEvent as KeyboardEvent).isComposing) return
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          submitRenameFolder(folder.folder_id)
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          setEditingFolderId(null)
+                        }
+                      }}
+                      className="min-w-0 flex-1 rounded border border-[#58e1c3] bg-[#090d11] px-1.5 py-0.5 text-[12px] text-white focus:outline-none"
+                    />
+                  </div>
+                ) : (
+                  <span
+                    onDoubleClick={(e) => {
+                      e.stopPropagation()
+                      setEditingFolderId(folder.folder_id)
+                      setEditingFolderText(folder.name)
+                    }}
+                    title="双击重命名文件夹"
+                    className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-[#e1e9f0]"
+                  >
+                    {folder.name}
+                  </span>
+                )}
+
+                {hasOnline && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" title="内有在线对话" />}
+                {hasUnread && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400" title="内有新回复" />}
+                <span className="ccr-mono text-[11px] text-[#7f909f]">{items.length}</span>
+
+                {!isEditingFolder && (
+                  <div
+                    className="flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingFolderId(folder.folder_id)
+                        setEditingFolderText(folder.name)
+                      }}
+                      className="rounded p-0.5 text-[#8495a5] hover:text-white"
+                      title="重命名文件夹"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    {confirmDeleteFolderId === folder.folder_id ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteFolderId(null)
+                          onDeleteFolder(folder.folder_id)
+                        }}
+                        className="rounded bg-rose-500/30 px-1.5 py-0.5 text-[10.5px] text-rose-200"
+                      >
+                        确认?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteFolderId(folder.folder_id)}
+                        className="rounded p-0.5 text-[#8495a5] hover:text-rose-300"
+                        title="删除文件夹"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {!isCollapsed && (
+                <div>
+                  {items.length === 0 ? (
+                    <div className="px-6 py-2.5 text-[11.5px] text-[#6d7f8e]">
+                      拖拽对话到此文件夹
+                    </div>
+                  ) : (
+                    items.map((s) => renderRailSessionItem(s, true))
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
+
+        {/* 未分组区域 */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'move'
+            if (dragOverTarget !== '__unfiled__') setDragOverTarget('__unfiled__')
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+            if (dragOverTarget === '__unfiled__') setDragOverTarget(null)
+          }}
+          onDrop={(e) => handleDropToFolder(e, null)}
+          className={dragOverTarget === '__unfiled__' ? 'bg-[#112230] ring-1 ring-inset ring-sky-400' : ''}
+        >
+          {folders.length > 0 && (
+            <div
+              onClick={() => setUnfiledCollapsed((v) => !v)}
+              className="flex cursor-pointer items-center gap-1.5 border-b border-[#222b33] bg-[#0d1217] px-3 py-1.5 text-[11.5px] text-[#8fa1b0]"
+            >
+              {unfiledCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+              <span className="font-medium">未分组对话</span>
+              <span className="ccr-mono ml-auto text-[11px]">{unfiledSessions.length}</span>
+            </div>
+          )}
+
+          {!unfiledCollapsed &&
+            (filteredSessions.length === 0 ? (
+              <div className="px-4 py-10 text-center text-[13px] text-[#8495a5]">
+                没有符合条件的对话
+                {(search || scopeFilter !== 'all' || projectFilter !== 'ALL') && (
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch('')
+                        setScopeFilter('all')
+                        setProjectFilter('ALL')
+                      }}
+                      className="ccr-txtbtn"
+                    >
+                      重置筛选
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              unfiledSessions.slice(0, 150).map((s) => renderRailSessionItem(s, false))
+            ))}
+        </div>
       </div>
     </div>
   )
@@ -1110,13 +1564,65 @@ export const MessagesPage: React.FC<Props> = ({
                 )}
               </button>
 
-              <h1 className="ccr-mono min-w-0 truncate text-[15px] font-semibold tracking-tight text-[#eef4f8]">
-                {activeSession.project_name}
-              </h1>
+              {editingHeaderTitle ? (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={headerTitleInputRef}
+                    value={headerTitleText}
+                    onChange={(e) => setHeaderTitleText(e.target.value)}
+                    onBlur={submitHeaderRename}
+                    onKeyDown={(e) => {
+                      if ((e.nativeEvent as KeyboardEvent).isComposing) return
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        submitHeaderRename()
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault()
+                        setEditingHeaderTitle(false)
+                      }
+                    }}
+                    placeholder="输入此对话的名称..."
+                    className="w-60 rounded border border-[#58e1c3] bg-[#080d12] px-2 py-0.5 text-[14px] font-semibold text-white focus:outline-none"
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHeaderTitleText(
+                      activeSession.custom_title || getSessionDisplayName(activeSession)
+                    )
+                    setEditingHeaderTitle(true)
+                  }}
+                  title="点击重命名当前对话"
+                  className="group inline-flex min-w-0 max-w-[340px] items-center gap-1.5 rounded px-1.5 py-0.5 text-left transition hover:bg-[#1a242e]"
+                >
+                  <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-[#eef4f8]">
+                    {getSessionDisplayName(activeSession)}
+                  </h1>
+                  <Pencil className="h-3 w-3 shrink-0 text-[#6e8294] opacity-70 group-hover:text-[#58e1c3] group-hover:opacity-100" />
+                </button>
+              )}
 
-              <span className="ccr-mono hidden items-center gap-1 truncate text-[12px] text-[#8ba0b0] sm:inline-flex">
-                <GitBranch className="h-3 w-3 shrink-0" />
-                <span className="truncate">{activeSession.git_branch || '无分支'}</span>
+              {activeSession.folder_id && (() => {
+                const fld = folders.find((f) => f.folder_id === activeSession.folder_id)
+                return fld ? (
+                  <span className="hidden items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 sm:inline-flex">
+                    <Folder className="h-3 w-3" />
+                    {fld.name}
+                  </span>
+                ) : null
+              })()}
+
+              <span className="ccr-mono hidden items-center gap-1 truncate text-[12px] text-[#8ba0b0] md:inline-flex">
+                <span>{activeSession.project_name}</span>
+                {activeSession.git_branch && (
+                  <>
+                    <span>·</span>
+                    <GitBranch className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{activeSession.git_branch}</span>
+                  </>
+                )}
               </span>
 
               <span className={`ccr-tag ${activeStatusMeta.cls}`}>
@@ -1124,7 +1630,7 @@ export const MessagesPage: React.FC<Props> = ({
               </span>
 
               <span className="ccr-mono hidden text-[12px] text-[#7c90a0] lg:inline">
-                {fmtTokens(activeSession.usage.total_tokens)} tokens
+                {fmtTokens(activeSession.usage.total_tokens)}
               </span>
 
               <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -1157,27 +1663,6 @@ export const MessagesPage: React.FC<Props> = ({
                       <span>文本记录</span>
                     </button>
                   </div>
-                )}
-
-                {viewMode === 'reader' && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={!nextUnreadSession}
-                      onClick={() => nextUnreadSession && switchToSession(nextUnreadSession.stable_key)}
-                      className="ccr-txtbtn"
-                    >
-                      下一未读
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleConfirmRead}
-                      className="ccr-txtbtn"
-                    >
-                      <CheckCheck className="h-3.5 w-3.5" />
-                      <span className="ccr-hide-sm">标为已读</span>
-                    </button>
-                  </>
                 )}
               </div>
             </header>

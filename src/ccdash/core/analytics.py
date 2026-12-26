@@ -27,15 +27,18 @@ def _aggregate_events_cached(
     today_start_ms: int,
     five_min_ago_ms: int,
     project_key: Optional[str],
+    allowed_session_ids: Optional[frozenset[str]] = None,
 ) -> dict[str, Any]:
     sig = db.token_events_signature(seven_days_start_ms)
     five_min_bucket = five_min_ago_ms // 15_000
+    allowed_sig = tuple(sorted(allowed_session_ids)) if allowed_session_ids is not None else None
     cache_key = (
         str(db.db_path),
         seven_days_start_ms,
         today_start_ms,
         Provider.CLAUDE.value,
         project_key or "",
+        allowed_sig,
         sig,
         five_min_bucket,
     )
@@ -79,6 +82,8 @@ def _aggregate_events_cached(
     today_cache_read = 0
     today_cache_write = 0
     today_requests = 0
+    week_tokens = 0
+    week_requests = 0
     recent_5m_tokens = 0
 
     by_model: dict[str, dict[str, Any]] = {}
@@ -88,6 +93,9 @@ def _aggregate_events_cached(
     for ev in events:
         prov = str(ev["provider"])
         if prov != Provider.CLAUDE.value:
+            continue
+        sid_ev = str(ev["session_id"])
+        if allowed_session_ids is not None and sid_ev not in allowed_session_ids:
             continue
         ts_ms = int(ev["timestamp_ms"])
         tot = int(ev["total_tokens"] or 0)
@@ -103,6 +111,8 @@ def _aggregate_events_cached(
             b["total_tokens"] += tot
             b["claude_tokens"] += tot
             b["requests"] += 1
+            week_tokens += tot
+            week_requests += 1
 
         if ts_ms >= today_start_ms:
             today_tokens += tot
@@ -166,6 +176,8 @@ def _aggregate_events_cached(
         "today_cache_read": today_cache_read,
         "today_cache_write": today_cache_write,
         "today_requests": today_requests,
+        "week_tokens": week_tokens,
+        "week_requests": week_requests,
         "recent_5m_tokens": recent_5m_tokens,
     }
     if len(_ANALYTICS_CACHE) > 64:
@@ -180,6 +192,7 @@ def build_overview_and_trends(
     *,
     project_key: Optional[str] = None,
     provider: Optional[str] = None,
+    allowed_session_ids: Optional[frozenset[str]] = None,
     now_ts: Optional[float] = None,
 ) -> dict[str, Any]:
     del provider  # 仅支持 Claude Code
@@ -198,6 +211,7 @@ def build_overview_and_trends(
         today_start_ms=today_start_ms,
         five_min_ago_ms=five_min_ago_ms,
         project_key=project_key,
+        allowed_session_ids=allowed_session_ids,
     )
     hourly = agg["hourly"]
     daily_7d = agg["daily_7d"]
@@ -224,6 +238,8 @@ def build_overview_and_trends(
             continue
         if project_key and s.project_key != project_key:
             continue
+        if allowed_session_ids is not None and s.session_id not in allowed_session_ids:
+            continue
         if s.usage.context_tokens and s.usage.context_window and s.usage.context_window > 0:
             if s.is_online or s.has_today_activity:
                 ctx_ratios.append(min(100.0, (s.usage.context_tokens / s.usage.context_window) * 100.0))
@@ -234,6 +250,7 @@ def build_overview_and_trends(
         for s in sessions
         if s.provider == Provider.CLAUDE.value
         and (not project_key or s.project_key == project_key)
+        and (allowed_session_ids is None or s.session_id in allowed_session_ids)
     ]
 
     claude_count = len(filtered_sessions)
@@ -252,6 +269,8 @@ def build_overview_and_trends(
             "today_cache_write_tokens": today_cache_write,
             "today_requests": today_requests,
             "today_billed_sessions": today_billed_sessions,
+            "week_tokens": agg["week_tokens"],
+            "week_requests": agg["week_requests"],
             "recent_5m_tokens": recent_5m_tokens,
             "claude_sessions": claude_count,
             "online_sessions": online_count,

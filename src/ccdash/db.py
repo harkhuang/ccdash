@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -109,6 +110,24 @@ CREATE TABLE IF NOT EXISTS message_dispatches (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dispatches_session ON message_dispatches(provider, session_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS folders (
+    folder_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS session_preferences (
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    custom_title TEXT NOT NULL DEFAULT '',
+    folder_id TEXT,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, session_id)
+);
 """
 
 
@@ -574,3 +593,149 @@ class CCDashDB:
         with self.transaction() as conn:
             conn.execute(f"UPDATE message_dispatches SET {sets} WHERE dispatch_id=?", vals)
         return self.get_dispatch(dispatch_id)
+
+    # ── Folders & Session Preferences (文件夹分组与对话重命名) ────────────────
+
+    def list_folders(self) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute(
+            "SELECT * FROM folders ORDER BY sort_order ASC, created_at_ms ASC"
+        ).fetchall()
+        return [
+            {
+                "folder_id": r["folder_id"],
+                "name": r["name"],
+                "sort_order": int(r["sort_order"]),
+                "collapsed": bool(r["collapsed"]),
+                "created_at_ms": int(r["created_at_ms"]),
+                "updated_at_ms": int(r["updated_at_ms"]),
+            }
+            for r in rows
+        ]
+
+    def get_folder(self, folder_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM folders WHERE folder_id=?", (folder_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "folder_id": row["folder_id"],
+            "name": row["name"],
+            "sort_order": int(row["sort_order"]),
+            "collapsed": bool(row["collapsed"]),
+            "created_at_ms": int(row["created_at_ms"]),
+            "updated_at_ms": int(row["updated_at_ms"]),
+        }
+
+    def create_folder(self, name: str) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:64] or "新建文件夹"
+        now_ms = int(time.time() * 1000)
+        folder_id = f"fld-{uuid.uuid4().hex[:12]}"
+        with self.transaction() as conn:
+            max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM folders").fetchone()
+            next_order = (int(max_row[0]) if max_row else 0) + 10
+            conn.execute(
+                """
+                INSERT INTO folders (folder_id, name, sort_order, collapsed, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, 0, ?, ?)
+                """,
+                (folder_id, clean_name, next_order, now_ms, now_ms),
+            )
+        return {
+            "folder_id": folder_id,
+            "name": clean_name,
+            "sort_order": next_order,
+            "collapsed": False,
+            "created_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+        }
+
+    def update_folder(
+        self,
+        folder_id: str,
+        *,
+        name: Optional[str] = None,
+        collapsed: Optional[bool] = None,
+        sort_order: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        updates: list[str] = []
+        vals: list[Any] = []
+        if name is not None:
+            clean = name.strip()[:64]
+            if clean:
+                updates.append("name=?")
+                vals.append(clean)
+        if collapsed is not None:
+            updates.append("collapsed=?")
+            vals.append(1 if collapsed else 0)
+        if sort_order is not None:
+            updates.append("sort_order=?")
+            vals.append(int(sort_order))
+        if not updates:
+            return self.get_folder(folder_id)
+        updates.append("updated_at_ms=?")
+        vals.append(int(time.time() * 1000))
+        vals.append(folder_id)
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE folders SET {', '.join(updates)} WHERE folder_id=?", vals)
+        return self.get_folder(folder_id)
+
+    def delete_folder(self, folder_id: str) -> bool:
+        now_ms = int(time.time() * 1000)
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE session_preferences SET folder_id=NULL, updated_at_ms=? WHERE folder_id=?",
+                (now_ms, folder_id),
+            )
+            cur = conn.execute("DELETE FROM folders WHERE folder_id=?", (folder_id,))
+            return cur.rowcount > 0
+
+    def get_all_session_preferences(self) -> dict[tuple[str, str], dict[str, Any]]:
+        rows = self._get_conn().execute("SELECT * FROM session_preferences").fetchall()
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            out[(r["provider"], r["session_id"])] = {
+                "custom_title": r["custom_title"] or "",
+                "folder_id": r["folder_id"] or None,
+                "updated_at_ms": int(r["updated_at_ms"]),
+            }
+        return out
+
+    def upsert_session_preference(
+        self,
+        provider: str,
+        session_id: str,
+        *,
+        custom_title: Any = ...,
+        folder_id: Any = ...,
+    ) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT custom_title, folder_id FROM session_preferences WHERE provider=? AND session_id=?",
+                (provider, session_id),
+            ).fetchone()
+            cur_title = (row["custom_title"] if row else "") or ""
+            cur_folder = (row["folder_id"] if row else None) or None
+
+            next_title = cur_title if custom_title is ... else (str(custom_title or "").strip()[:120])
+            next_folder = cur_folder if folder_id is ... else ((str(folder_id).strip() or None) if folder_id else None)
+
+            conn.execute(
+                """
+                INSERT INTO session_preferences (provider, session_id, custom_title, folder_id, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(provider, session_id) DO UPDATE SET
+                    custom_title=excluded.custom_title,
+                    folder_id=excluded.folder_id,
+                    updated_at_ms=excluded.updated_at_ms
+                """,
+                (provider, session_id, next_title, next_folder, now_ms),
+            )
+        return {
+            "provider": provider,
+            "session_id": session_id,
+            "custom_title": next_title,
+            "folder_id": next_folder,
+            "updated_at_ms": now_ms,
+        }

@@ -1,16 +1,34 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   BarChart3,
-  ListTree,
+  FolderTree,
   RefreshCw,
   Terminal,
 } from 'lucide-react'
-import { fetchBootstrap, fmtTokens } from './api'
-import type { BootstrapPayload, NavPage, Session } from './types'
+import {
+  createFolderApi,
+  deleteFolderApi,
+  fetchBootstrap,
+  fmtTokens,
+  markSessionRead,
+  updateFolderApi,
+  updateSessionMetaApi,
+} from './api'
+import type { BootstrapPayload, FolderItem, NavPage, Session } from './types'
 import { MessagesPage } from './components/MessagesPage'
 import { SessionsPage } from './components/SessionsPage'
 import { UsagePage } from './components/UsagePage'
+
+export function getSessionDisplayName(s: Session): string {
+  const custom = (s.custom_title || '').trim()
+  if (custom) return custom
+  const disp = (s.display_name || '').trim()
+  if (disp) return disp
+  const title = (s.title || '').trim()
+  if (title && !title.startsWith('claude 会话')) return title
+  return `${s.project_name} 对话`
+}
 
 export default function App() {
   const [page, setPage] = useState<NavPage>('sessions')
@@ -20,12 +38,13 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false)
   const [sseDisconnectedOnce, setSseDisconnectedOnce] = useState(false)
 
-  const messagesLeaveAckRef = useRef<(() => Promise<void>) | null>(null)
-
   const loadBootstrap = useCallback(async () => {
     try {
       const payload = await fetchBootstrap()
-      setData(payload)
+      setData({
+        ...payload,
+        folders: payload.folders ?? [],
+      })
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败')
@@ -58,6 +77,7 @@ export default function App() {
               ? {
                   ...prev,
                   overview: msg.overview,
+                  folders: msg.folders ?? prev.folders ?? [],
                   projects: msg.projects,
                   sessions: msg.sessions,
                   home_session_keys: msg.home_session_keys ?? prev.home_session_keys,
@@ -74,20 +94,197 @@ export default function App() {
     return () => es.close()
   }, [loadBootstrap])
 
-  const navigateTo = useCallback(
-    async (nextPage: NavPage) => {
-      if (page === 'messages' && nextPage !== 'messages' && messagesLeaveAckRef.current) {
-        await messagesLeaveAckRef.current()
+  // 点击或打开任意对话框即刻将其标记为已读（0ms 乐观清除未读 + 同步持久化后端）
+  const acknowledgeSessionImmediate = useCallback((s: Session) => {
+    setData((prev) => {
+      if (!prev) return prev
+      const target = prev.sessions.find((item) => item.stable_key === s.stable_key)
+      if (!target || !target.is_unread) return prev
+      const nextSessions = prev.sessions.map((item) =>
+        item.stable_key === s.stable_key ? { ...item, is_unread: false, unread_count: 0 } : item
+      )
+      const nextUnreadTotal = nextSessions.reduce((acc, item) => acc + (item.is_unread ? 1 : 0), 0)
+      return {
+        ...prev,
+        overview: { ...prev.overview, unread_count: nextUnreadTotal },
+        sessions: nextSessions,
       }
-      setPage(nextPage)
+    })
+    if (s.is_unread || s.latest_completed_msg_ts_ms > 0) {
+      markSessionRead(s.provider, s.session_id, {
+        message_id: s.latest_completed_msg_id,
+        timestamp_ms: s.latest_completed_msg_ts_ms,
+        ordinal: s.latest_completed_msg_ordinal,
+        source: 'web:click_open',
+      }).catch(() => {})
+    }
+  }, [])
+
+  const selectSessionByKey = useCallback(
+    (key: string) => {
+      setSelectedSessionKey(key)
+      const hit = data?.sessions.find((s) => s.stable_key === key)
+      if (hit) {
+        acknowledgeSessionImmediate(hit)
+      }
     },
-    [page]
+    [data?.sessions, acknowledgeSessionImmediate]
   )
 
-  const openSession = (s: Session) => {
-    setSelectedSessionKey(s.stable_key)
-    setPage('messages')
-  }
+  const openSession = useCallback(
+    (s: Session) => {
+      setSelectedSessionKey(s.stable_key)
+      acknowledgeSessionImmediate(s)
+      setPage('messages')
+    },
+    [acknowledgeSessionImmediate]
+  )
+
+  // 当正停留在对话页面观看当前激活会话，若有新回复进来也自动标为已读
+  useEffect(() => {
+    if (page !== 'messages' || !data || data.sessions.length === 0) return
+    const active =
+      (selectedSessionKey && data.sessions.find((s) => s.stable_key === selectedSessionKey)) ||
+      data.sessions[0]
+    if (active && active.is_unread) {
+      acknowledgeSessionImmediate(active)
+    }
+  }, [page, selectedSessionKey, data, acknowledgeSessionImmediate])
+
+  // ── 文件夹与对话命名乐观管理操作 ───────────────────────────────────────────
+
+  const handleCreateFolder = useCallback(
+    async (name: string, initialSession?: Session): Promise<FolderItem | null> => {
+      const clean = name.trim() || '新建文件夹'
+      try {
+        const res = await createFolderApi(clean, initialSession?.session_id)
+        setData((prev) => {
+          if (!prev) return prev
+          const nextSessions = initialSession
+            ? prev.sessions.map((s) =>
+                s.stable_key === initialSession.stable_key
+                  ? { ...s, folder_id: res.folder.folder_id }
+                  : s
+              )
+            : prev.sessions
+          return { ...prev, folders: res.folders, sessions: nextSessions }
+        })
+        return res.folder
+      } catch {
+        return null
+      }
+    },
+    []
+  )
+
+  const handleUpdateFolder = useCallback(
+    async (folderId: string, patch: { name?: string; collapsed?: boolean }) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          folders: (prev.folders || []).map((f) =>
+            f.folder_id === folderId
+              ? {
+                  ...f,
+                  ...(patch.name !== undefined ? { name: patch.name.trim() || f.name } : {}),
+                  ...(patch.collapsed !== undefined ? { collapsed: patch.collapsed } : {}),
+                }
+              : f
+          ),
+        }
+      })
+      try {
+        const res = await updateFolderApi(folderId, patch)
+        setData((prev) => (prev ? { ...prev, folders: res.folders } : prev))
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          folders: (prev.folders || []).filter((f) => f.folder_id !== folderId),
+          sessions: prev.sessions.map((s) =>
+            s.folder_id === folderId ? { ...s, folder_id: null } : s
+          ),
+        }
+      })
+      try {
+        const res = await deleteFolderApi(folderId)
+        setData((prev) => (prev ? { ...prev, folders: res.folders } : prev))
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleRenameSession = useCallback(
+    async (s: Session, customTitle: string) => {
+      const clean = customTitle.trim()
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.map((item) => {
+            if (item.stable_key !== s.stable_key) return item
+            const fallback =
+              item.title && !item.title.startsWith('claude 会话')
+                ? item.title
+                : `${item.project_name} 对话`
+            return {
+              ...item,
+              custom_title: clean,
+              display_name: clean || fallback,
+            }
+          }),
+        }
+      })
+      try {
+        await updateSessionMetaApi(s.provider, s.session_id, { custom_title: clean })
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleMoveSessionToFolder = useCallback(
+    async (s: Session, folderId: string | null) => {
+      if ((s.folder_id || null) === folderId) return
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          // 拖入某文件夹时自动展开该文件夹，反馈清晰自然
+          folders: folderId
+            ? (prev.folders || []).map((f) =>
+                f.folder_id === folderId ? { ...f, collapsed: false } : f
+              )
+            : prev.folders,
+          sessions: prev.sessions.map((item) =>
+            item.stable_key === s.stable_key ? { ...item, folder_id: folderId } : item
+          ),
+        }
+      })
+      try {
+        await updateSessionMetaApi(s.provider, s.session_id, { folder_id: folderId })
+        if (folderId) {
+          updateFolderApi(folderId, { collapsed: false }).catch(() => {})
+        }
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
 
   const navItems: Array<{
     id: NavPage
@@ -97,19 +294,19 @@ export default function App() {
   }> = [
     {
       id: 'sessions',
-      label: '会话总览',
-      icon: ListTree,
+      label: '会话管理',
+      icon: FolderTree,
       badge: data?.overview.online_sessions,
     },
     {
       id: 'messages',
-      label: '同步终端 / 对话',
+      label: '对话终端',
       icon: Terminal,
       badge: data?.overview.unread_count,
     },
     {
       id: 'usage',
-      label: 'Token 统计',
+      label: '流量统计',
       icon: BarChart3,
     },
   ]
@@ -118,14 +315,14 @@ export default function App() {
 
   return (
     <div className="flex h-[100dvh] w-full overflow-hidden bg-[#090d16] text-slate-200">
-      {/* 全局最左侧固定导航栏：任何页面、任何点击下永久保持固定，绝不消失 */}
+      {/* 全局最左侧固定导航栏：永久常驻 */}
       <aside
         data-testid="global-left-nav"
         className="flex w-48 shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b] lg:w-52"
       >
         <button
           type="button"
-          onClick={() => navigateTo('sessions')}
+          onClick={() => setPage('sessions')}
           className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5 text-left transition hover:bg-slate-800/30"
         >
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
@@ -133,7 +330,7 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <div className="truncate text-sm font-bold tracking-tight text-white">CCDash</div>
-            <div className="truncate text-[10px] text-slate-400">Claude 原生多端同步</div>
+            <div className="truncate text-[10px] text-slate-400">Claude 多端同步工作台</div>
           </div>
         </button>
 
@@ -145,7 +342,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => navigateTo(item.id)}
+                onClick={() => setPage(item.id)}
                 aria-current={active ? 'page' : undefined}
                 className={`flex w-full items-center justify-between rounded-md px-3 py-2.5 font-medium transition ${
                   active
@@ -183,7 +380,7 @@ export default function App() {
               type="button"
               onClick={loadBootstrap}
               className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
-              title="立即刷新会话与统计"
+              title="立即刷新"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
@@ -210,7 +407,7 @@ export default function App() {
               </span>
               {data && (
                 <span className="hidden font-mono text-[11px] text-slate-400 md:inline">
-                  Claude 在线 {data.overview.online_sessions} · 今日 {fmtTokens(data.overview.today_tokens)} tokens
+                  在线 {data.overview.online_sessions} · 今日流量 {fmtTokens(data.overview.today_tokens)}
                 </span>
               )}
             </div>
@@ -228,7 +425,7 @@ export default function App() {
           className={
             isWorkspacePage
               ? 'ccr-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0c1014] text-[#e1e8ed]'
-              : 'flex-1 overflow-y-auto p-4'
+              : 'flex-1 overflow-y-auto p-4 md:p-5'
           }
         >
           {sseDisconnectedOnce && !sseConnected && (
@@ -249,23 +446,43 @@ export default function App() {
             </div>
           )}
           {!data ? (
-            <div className="py-20 text-center text-xs text-slate-500">正在同步 Claude Code 会话数据...</div>
+            <div className="py-20 text-center text-xs text-slate-500">正在同步会话数据...</div>
           ) : (
             <>
-              {page === 'sessions' && <SessionsPage sessions={data.sessions} onOpenMessages={openSession} />}
+              {page === 'sessions' && (
+                <SessionsPage
+                  sessions={data.sessions}
+                  folders={data.folders || []}
+                  onOpenMessages={openSession}
+                  onCreateFolder={handleCreateFolder}
+                  onUpdateFolder={handleUpdateFolder}
+                  onDeleteFolder={handleDeleteFolder}
+                  onRenameSession={handleRenameSession}
+                  onMoveSession={handleMoveSessionToFolder}
+                />
+              )}
               {page === 'messages' && (
                 <MessagesPage
                   projects={data.projects}
+                  folders={data.folders || []}
                   sessions={data.sessions}
                   selectedSessionKey={selectedSessionKey}
-                  onSelectSession={setSelectedSessionKey}
-                  onReadUpdated={loadBootstrap}
-                  onRegisterLeaveAck={(fn) => {
-                    messagesLeaveAckRef.current = fn
-                  }}
+                  onSelectSession={selectSessionByKey}
+                  onCreateFolder={handleCreateFolder}
+                  onUpdateFolder={handleUpdateFolder}
+                  onDeleteFolder={handleDeleteFolder}
+                  onRenameSession={handleRenameSession}
+                  onMoveSession={handleMoveSessionToFolder}
                 />
               )}
-              {page === 'usage' && <UsagePage data={data} projects={data.projects} />}
+              {page === 'usage' && (
+                <UsagePage
+                  data={data}
+                  projects={data.projects}
+                  folders={data.folders || []}
+                  onOpenSession={openSession}
+                />
+              )}
             </>
           )}
         </main>

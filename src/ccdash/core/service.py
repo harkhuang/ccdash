@@ -145,8 +145,10 @@ class CCDashService:
             (Provider.CLAUDE.value, sid): p for sid, p in parsed_claude.items()
         }
 
-        # 4. 加载全部持久化已读水位
+        # 4. 加载全部持久化已读水位、文件夹与对话自定义命名
         read_states = self.read_state_mgr.get_all()
+        valid_folder_ids = {f["folder_id"] for f in self.db.list_folders()}
+        session_prefs = self.db.get_all_session_preferences()
 
         # 5. 合并日志会话与活跃运行实例（按完整 (provider, session_id) 合并，不重复计数）
         all_keys = set(parsed_all.keys()) | set(runtime_by_key.keys())
@@ -232,6 +234,19 @@ class CCDashService:
             elif status == RuntimeStatus.WAITING:
                 away_summary = status_reason
 
+            raw_title = parsed.title if parsed and parsed.title else ""
+            pref = session_prefs.get(key) or {}
+            custom_title = str(pref.get("custom_title") or "").strip()
+            raw_folder = pref.get("folder_id")
+            folder_id = raw_folder if (raw_folder and raw_folder in valid_folder_ids) else None
+
+            if custom_title:
+                display_name = custom_title
+            elif raw_title and not raw_title.startswith(f"{prov} 会话"):
+                display_name = raw_title
+            else:
+                display_name = f"{proj_name} 对话"
+
             sess = Session(
                 provider=prov,
                 session_id=sid,
@@ -239,7 +254,10 @@ class CCDashService:
                 project_name=proj_name,
                 cwd=cwd,
                 git_branch=parsed.git_branch if parsed else None,
-                title=(parsed.title if parsed and parsed.title else f"{prov} 会话 {sid[:8]}"),
+                title=(raw_title if raw_title else f"{proj_name} 对话"),
+                custom_title=custom_title,
+                display_name=display_name,
+                folder_id=folder_id,
                 latest_summary=(
                     parsed.latest_summary
                     if parsed and parsed.latest_summary
@@ -298,6 +316,7 @@ class CCDashService:
                     project_name=proj_name,
                     cwd=cwd,
                     title=f"[待关联] {inst.provider} PID {inst.pid}",
+                    display_name=f"{proj_name} (启动中)",
                     latest_summary=inst.association_reason,
                     can_discover=True,
                     can_read=False,
@@ -452,14 +471,21 @@ class CCDashService:
         *,
         project_key: Optional[str] = None,
         provider: Optional[str] = None,
+        folder_id: Optional[str] = None,
     ) -> dict[str, Any]:
         if not self._last_sessions:
             self.refresh()
+        allowed_sids: Optional[frozenset[str]] = None
+        if folder_id == "__unfiled__":
+            allowed_sids = frozenset(s.session_id for s in self._last_sessions if not s.folder_id)
+        elif folder_id:
+            allowed_sids = frozenset(s.session_id for s in self._last_sessions if s.folder_id == folder_id)
         data = build_overview_and_trends(
             self.db,
             self._last_sessions,
             project_key=project_key,
             provider=provider,
+            allowed_session_ids=allowed_sids,
         )
         # 移除内部辅助映射，仅返回可序列化结构
         return {
