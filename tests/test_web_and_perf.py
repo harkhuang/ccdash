@@ -160,3 +160,64 @@ def test_folders_drag_group_rename_and_folder_analytics(isolated_config):
     by_id_after = {s["session_id"]: s for s in boot_after["sessions"]}
     assert by_id_after[sid1]["folder_id"] is None
     assert by_id_after[sid1]["display_name"] == "支付宝回调修复"
+
+
+def test_session_trash_restore_permanent_delete_and_empty_trash(isolated_config):
+    """验证两层删除：移入回收站 -> 恢复 -> 再次移入 -> 彻底删除（删磁盘 JSONL 但保留历史流量账单）及清空回收站。"""
+    now_ms = int(time.time() * 1000)
+    sid1 = "sess-trash-1"
+    sid2 = "sess-trash-2"
+    p1 = isolated_config.claude_dir / "projects" / "-proj-t" / f"{sid1}.jsonl"
+    p2 = isolated_config.claude_dir / "projects" / "-proj-t" / f"{sid2}.jsonl"
+    write_jsonl(
+        p1,
+        [
+            {"type": "user", "uuid": "u1", "sessionId": sid1, "cwd": "/proj/t", "timestamp": now_ms - 4000, "message": {"role": "user", "content": "废对话1"}},
+            {"type": "assistant", "uuid": "a1", "sessionId": sid1, "cwd": "/proj/t", "timestamp": now_ms - 2000, "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4", "stop_reason": "end_turn", "content": [{"type": "text", "text": "回复1"}], "usage": {"input_tokens": 500, "output_tokens": 100}}},
+        ],
+    )
+    write_jsonl(
+        p2,
+        [
+            {"type": "user", "uuid": "u2", "sessionId": sid2, "cwd": "/proj/t", "timestamp": now_ms - 3000, "message": {"role": "user", "content": "废对话2"}},
+            {"type": "assistant", "uuid": "a2", "sessionId": sid2, "cwd": "/proj/t", "timestamp": now_ms - 1000, "message": {"id": "m2", "role": "assistant", "model": "claude-sonnet-4", "stop_reason": "end_turn", "content": [{"type": "text", "text": "回复2"}], "usage": {"input_tokens": 200, "output_tokens": 50}}},
+        ],
+    )
+
+    svc = CCDashService(isolated_config, proc_scanner=lambda: [], tmux_controller=DummyTmux())
+    app = create_app(isolated_config, service=svc, write_token="trash-tok")
+    client = TestClient(app)
+    headers = {"X-CCDash-Token": "trash-tok", "Origin": "http://127.0.0.1:18999"}
+
+    # 初始 2 条均正常
+    b0 = client.get("/api/bootstrap").json()
+    assert len(b0["sessions"]) == 2
+    assert b0["overview"]["today_tokens"] == 850
+
+    # 1. 移入回收站：文件仍存在，但 is_trashed=True 且不计入未读
+    assert client.post(f"/api/sessions/claude/{sid1}/trash", headers=headers).status_code == 200
+    assert p1.is_file()
+    b1 = client.get("/api/bootstrap").json()
+    by_id1 = {s["session_id"]: s for s in b1["sessions"]}
+    assert by_id1[sid1]["is_trashed"] is True
+    assert by_id1[sid2]["is_trashed"] is False
+
+    # 2. 从回收站恢复
+    assert client.post(f"/api/sessions/claude/{sid1}/restore", headers=headers).status_code == 200
+    b2 = client.get("/api/bootstrap").json()
+    assert {s["session_id"]: s["is_trashed"] for s in b2["sessions"]}[sid1] is False
+
+    # 3. 彻底删除 sid1：磁盘 JSONL 被删除，列表中彻底消失，但历史流量账单 850 保持不变
+    assert client.delete(f"/api/sessions/claude/{sid1}", headers=headers).status_code == 200
+    assert not p1.exists()
+    b3 = client.get("/api/bootstrap").json()
+    assert [s["session_id"] for s in b3["sessions"]] == [sid2]
+    assert b3["overview"]["today_tokens"] == 850
+
+    # 4. 将 sid2 移入回收站并一键清空回收站
+    assert client.post(f"/api/sessions/claude/{sid2}/trash", headers=headers).status_code == 200
+    r_empty = client.post("/api/trash/empty", headers=headers)
+    assert r_empty.status_code == 200
+    assert r_empty.json()["deleted_count"] == 1
+    assert not p2.exists()
+    assert client.get("/api/bootstrap").json()["sessions"] == []

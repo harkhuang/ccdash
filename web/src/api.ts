@@ -201,6 +201,47 @@ export async function updateSessionMetaApi(
   return res.json()
 }
 
+export async function trashSessionApi(provider: string, sessionId: string): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/trash`,
+    {
+      method: 'POST',
+      headers: { 'X-CCDash-Token': cachedWriteToken },
+    }
+  )
+  if (!res.ok) throw new Error(`移入回收站失败 (${res.status})`)
+}
+
+export async function restoreSessionApi(provider: string, sessionId: string): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/restore`,
+    {
+      method: 'POST',
+      headers: { 'X-CCDash-Token': cachedWriteToken },
+    }
+  )
+  if (!res.ok) throw new Error(`恢复对话失败 (${res.status})`)
+}
+
+export async function deleteSessionPermanentlyApi(provider: string, sessionId: string): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}`,
+    {
+      method: 'DELETE',
+      headers: { 'X-CCDash-Token': cachedWriteToken },
+    }
+  )
+  if (!res.ok) throw new Error(`彻底删除失败 (${res.status})`)
+}
+
+export async function emptyTrashApi(): Promise<void> {
+  const res = await fetch('/api/trash/empty', {
+    method: 'POST',
+    headers: { 'X-CCDash-Token': cachedWriteToken },
+  })
+  if (!res.ok) throw new Error(`清空回收站失败 (${res.status})`)
+}
+
 export function fmtTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '不可用'
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`

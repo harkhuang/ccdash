@@ -130,6 +130,8 @@ export interface Session {
   custom_title: string
   display_name: string
   folder_id: string | null
+  trashed_at_ms?: number
+  is_trashed?: boolean
   latest_summary: string
   model: string | null
   source_path: string | null

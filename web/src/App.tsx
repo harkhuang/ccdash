@@ -9,9 +9,13 @@ import {
 import {
   createFolderApi,
   deleteFolderApi,
+  deleteSessionPermanentlyApi,
+  emptyTrashApi,
   fetchBootstrap,
   fmtTokens,
   markSessionRead,
+  restoreSessionApi,
+  trashSessionApi,
   updateFolderApi,
   updateSessionMetaApi,
 } from './api'
@@ -286,6 +290,97 @@ export default function App() {
     [loadBootstrap]
   )
 
+  const handleTrashSession = useCallback(
+    async (s: Session) => {
+      const nowMs = Date.now()
+      setData((prev) => {
+        if (!prev) return prev
+        const nextSessions = prev.sessions.map((item) =>
+          item.stable_key === s.stable_key
+            ? { ...item, is_trashed: true, trashed_at_ms: nowMs, is_unread: false, unread_count: 0 }
+            : item
+        )
+        const nextUnread = nextSessions.filter((x) => !x.is_trashed && x.is_unread).length
+        const nextOnline = nextSessions.filter((x) => !x.is_trashed && x.is_online).length
+        return {
+          ...prev,
+          overview: { ...prev.overview, unread_count: nextUnread, online_sessions: nextOnline },
+          sessions: nextSessions,
+        }
+      })
+      if (selectedSessionKey === s.stable_key) {
+        const nextActive = (data?.sessions || []).find(
+          (item) => !item.is_trashed && !item.is_unlinked && item.stable_key !== s.stable_key
+        )
+        setSelectedSessionKey(nextActive ? nextActive.stable_key : null)
+      }
+      try {
+        await trashSessionApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [data?.sessions, selectedSessionKey, loadBootstrap]
+  )
+
+  const handleRestoreSession = useCallback(
+    async (s: Session) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.map((item) =>
+            item.stable_key === s.stable_key
+              ? { ...item, is_trashed: false, trashed_at_ms: 0 }
+              : item
+          ),
+        }
+      })
+      try {
+        await restoreSessionApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleDeleteSessionPermanently = useCallback(
+    async (s: Session) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.filter((item) => item.stable_key !== s.stable_key),
+        }
+      })
+      try {
+        await deleteSessionPermanentlyApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleEmptyTrash = useCallback(async () => {
+    setData((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        sessions: prev.sessions.filter((item) => !item.is_trashed),
+      }
+    })
+    try {
+      await emptyTrashApi()
+    } catch {
+      loadBootstrap()
+    }
+  }, [loadBootstrap])
+
+  const activeSessions = (data?.sessions || []).filter((s) => !s.is_trashed)
+  const trashedSessions = (data?.sessions || []).filter((s) => s.is_trashed)
+
   const navItems: Array<{
     id: NavPage
     label: string
@@ -451,7 +546,8 @@ export default function App() {
             <>
               {page === 'sessions' && (
                 <SessionsPage
-                  sessions={data.sessions}
+                  sessions={activeSessions}
+                  trashedSessions={trashedSessions}
                   folders={data.folders || []}
                   onOpenMessages={openSession}
                   onCreateFolder={handleCreateFolder}
@@ -459,13 +555,17 @@ export default function App() {
                   onDeleteFolder={handleDeleteFolder}
                   onRenameSession={handleRenameSession}
                   onMoveSession={handleMoveSessionToFolder}
+                  onTrashSession={handleTrashSession}
+                  onRestoreSession={handleRestoreSession}
+                  onDeleteSessionPermanently={handleDeleteSessionPermanently}
+                  onEmptyTrash={handleEmptyTrash}
                 />
               )}
               {page === 'messages' && (
                 <MessagesPage
                   projects={data.projects}
                   folders={data.folders || []}
-                  sessions={data.sessions}
+                  sessions={activeSessions}
                   selectedSessionKey={selectedSessionKey}
                   onSelectSession={selectSessionByKey}
                   onCreateFolder={handleCreateFolder}
@@ -473,6 +573,7 @@ export default function App() {
                   onDeleteFolder={handleDeleteFolder}
                   onRenameSession={handleRenameSession}
                   onMoveSession={handleMoveSessionToFolder}
+                  onTrashSession={handleTrashSession}
                 />
               )}
               {page === 'usage' && (

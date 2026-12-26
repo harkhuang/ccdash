@@ -10,6 +10,7 @@ import {
   FolderPlus,
   GripVertical,
   Pencil,
+  RotateCcw,
   Search,
   Trash2,
   X,
@@ -21,6 +22,7 @@ import { StatusBadge, UnreadBadge } from './StatusBadge'
 
 interface Props {
   sessions: Session[]
+  trashedSessions: Session[]
   folders: FolderItem[]
   onOpenMessages: (s: Session) => void
   onCreateFolder: (name: string, initialSession?: Session) => Promise<FolderItem | null>
@@ -28,10 +30,15 @@ interface Props {
   onDeleteFolder: (folderId: string) => Promise<void>
   onRenameSession: (s: Session, customTitle: string) => Promise<void>
   onMoveSession: (s: Session, folderId: string | null) => Promise<void>
+  onTrashSession: (s: Session) => Promise<void>
+  onRestoreSession: (s: Session) => Promise<void>
+  onDeleteSessionPermanently: (s: Session) => Promise<void>
+  onEmptyTrash: () => Promise<void>
 }
 
 export const SessionsPage: React.FC<Props> = ({
   sessions,
+  trashedSessions,
   folders,
   onOpenMessages,
   onCreateFolder,
@@ -39,11 +46,18 @@ export const SessionsPage: React.FC<Props> = ({
   onDeleteFolder,
   onRenameSession,
   onMoveSession,
+  onTrashSession,
+  onRestoreSession,
+  onDeleteSessionPermanently,
+  onEmptyTrash,
 }) => {
   const [query, setQuery] = useState('')
   const [onlyOnline, setOnlyOnline] = useState(false)
   const [onlyUnread, setOnlyUnread] = useState(false)
   const [sortBy, setSortBy] = useState<'default' | 'tokens' | 'recent'>('default')
+  const [showTrash, setShowTrash] = useState(false)
+  const [confirmPurgeKey, setConfirmPurgeKey] = useState<string | null>(null)
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false)
 
   // 新建与重命名状态
   const [creatingFolder, setCreatingFolder] = useState(false)
@@ -388,6 +402,15 @@ export const SessionsPage: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => onTrashSession(s)}
+              className="rounded p-1.5 text-slate-400 hover:bg-rose-950/60 hover:text-rose-300"
+              title="移入回收站（可随时恢复）"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
 
@@ -468,10 +491,167 @@ export const SessionsPage: React.FC<Props> = ({
           <option value="recent">排序: 最近时间</option>
           <option value="tokens">排序: 流量消耗</option>
         </select>
+
+        <button
+          type="button"
+          onClick={() => {
+            setShowTrash((v) => !v)
+            setConfirmPurgeKey(null)
+            setConfirmEmptyTrash(false)
+          }}
+          className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 font-medium transition ${
+            showTrash
+              ? 'border-rose-500/60 bg-rose-500/15 text-rose-200'
+              : 'border-slate-700 bg-[#0b101b] text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          <span>回收站</span>
+          {trashedSessions.length > 0 && (
+            <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+              {trashedSessions.length}
+            </span>
+          )}
+        </button>
+
         <span className="font-mono text-slate-500">
-          {folders.length > 0 ? `${folders.length} 个文件夹 · ` : ''}共 {filtered.length} 个对话
+          {showTrash
+            ? `回收站 ${trashedSessions.length} 个`
+            : `${folders.length > 0 ? `${folders.length} 个文件夹 · ` : ''}共 ${filtered.length} 个对话`}
         </span>
       </div>
+
+      {/* 回收站视图：支持一键恢复 / 原地二次确认彻底删除 / 清空回收站 */}
+      {showTrash ? (
+        <div className="overflow-hidden rounded-lg border border-slate-800 bg-[#0f1623]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#121927] px-4 py-3 text-xs">
+            <div className="flex items-center gap-2 text-slate-200">
+              <Trash2 className="h-4 w-4 text-rose-400" />
+              <span className="font-semibold">回收站</span>
+              <span className="text-[11px] text-slate-400">
+                可随时恢复到原文件夹；彻底删除将同步清理原对话日志（保留历史流量账单）
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {trashedSessions.length > 0 &&
+                (confirmEmptyTrash ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmEmptyTrash(false)
+                        onEmptyTrash()
+                      }}
+                      className="rounded bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                    >
+                      确认清空全部 {trashedSessions.length} 个
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmEmptyTrash(false)}
+                      className="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:text-white"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmEmptyTrash(true)}
+                    className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-rose-300 hover:bg-rose-500/20"
+                  >
+                    清空回收站
+                  </button>
+                ))}
+              <button
+                type="button"
+                onClick={() => setShowTrash(false)}
+                className="rounded border border-slate-700 px-2.5 py-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+              >
+                返回列表
+              </button>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-800/60">
+            {trashedSessions.length === 0 ? (
+              <div className="px-4 py-12 text-center text-xs text-slate-500">回收站是空的</div>
+            ) : (
+              trashedSessions.map((s) => {
+                const dispName = getSessionDisplayName(s)
+                const isConfirming = confirmPurgeKey === s.stable_key
+                return (
+                  <div
+                    key={s.stable_key}
+                    className="flex items-center gap-3 px-4 py-3 text-xs hover:bg-slate-800/30"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate font-semibold text-slate-200">{dispName}</span>
+                        <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                          {s.project_name}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                        {s.latest_summary || s.title}
+                      </div>
+                    </div>
+
+                    <div className="hidden shrink-0 text-right font-mono text-[11px] text-slate-500 sm:block">
+                      <div>{fmtTokens(s.usage.total_tokens)}</div>
+                      <div>{fmtRelativeTime(s.trashed_at_ms || s.last_activity_ms)}</div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onRestoreSession(s)}
+                        className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-300 hover:bg-emerald-500/25"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        恢复
+                      </button>
+
+                      {isConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmPurgeKey(null)
+                              onDeleteSessionPermanently(s)
+                            }}
+                            className="rounded bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-500"
+                          >
+                            确认彻底删除
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmPurgeKey(null)}
+                            className="rounded px-2 py-1 text-slate-400 hover:text-white"
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmPurgeKey(s.stable_key)}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-rose-300 hover:bg-rose-500/20"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          彻底删除
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
 
       {/* 内联新建文件夹输入条 */}
       {creatingFolder && (
@@ -761,6 +941,8 @@ export const SessionsPage: React.FC<Props> = ({
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   )
 }

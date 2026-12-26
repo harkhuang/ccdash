@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS session_preferences (
     session_id TEXT NOT NULL,
     custom_title TEXT NOT NULL DEFAULT '',
     folder_id TEXT,
+    trashed_at_ms INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider, session_id)
 );
@@ -159,6 +160,10 @@ class CCDashDB:
     def _init_schema(self) -> None:
         conn = self._get_conn()
         conn.executescript(SCHEMA_SQL)
+        # 兼容已有旧表结构：幂等补齐 trashed_at_ms 列
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(session_preferences)").fetchall()}
+        if "trashed_at_ms" not in cols:
+            conn.execute("ALTER TABLE session_preferences ADD COLUMN trashed_at_ms INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
@@ -697,6 +702,7 @@ class CCDashDB:
             out[(r["provider"], r["session_id"])] = {
                 "custom_title": r["custom_title"] or "",
                 "folder_id": r["folder_id"] or None,
+                "trashed_at_ms": int(r["trashed_at_ms"] or 0),
                 "updated_at_ms": int(r["updated_at_ms"]),
             }
         return out
@@ -708,34 +714,51 @@ class CCDashDB:
         *,
         custom_title: Any = ...,
         folder_id: Any = ...,
+        trashed_at_ms: Any = ...,
     ) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         with self.transaction() as conn:
             row = conn.execute(
-                "SELECT custom_title, folder_id FROM session_preferences WHERE provider=? AND session_id=?",
+                "SELECT custom_title, folder_id, trashed_at_ms FROM session_preferences WHERE provider=? AND session_id=?",
                 (provider, session_id),
             ).fetchone()
             cur_title = (row["custom_title"] if row else "") or ""
             cur_folder = (row["folder_id"] if row else None) or None
+            cur_trashed = int(row["trashed_at_ms"] or 0) if row else 0
 
             next_title = cur_title if custom_title is ... else (str(custom_title or "").strip()[:120])
             next_folder = cur_folder if folder_id is ... else ((str(folder_id).strip() or None) if folder_id else None)
+            next_trashed = cur_trashed if trashed_at_ms is ... else max(0, int(trashed_at_ms or 0))
 
             conn.execute(
                 """
-                INSERT INTO session_preferences (provider, session_id, custom_title, folder_id, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO session_preferences (provider, session_id, custom_title, folder_id, trashed_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, session_id) DO UPDATE SET
                     custom_title=excluded.custom_title,
                     folder_id=excluded.folder_id,
+                    trashed_at_ms=excluded.trashed_at_ms,
                     updated_at_ms=excluded.updated_at_ms
                 """,
-                (provider, session_id, next_title, next_folder, now_ms),
+                (provider, session_id, next_title, next_folder, next_trashed, now_ms),
             )
         return {
             "provider": provider,
             "session_id": session_id,
             "custom_title": next_title,
             "folder_id": next_folder,
+            "trashed_at_ms": next_trashed,
             "updated_at_ms": now_ms,
         }
+
+    def purge_session_records(self, provider: str, session_id: str, source_path: Optional[str] = None) -> None:
+        """彻底清理会话在 SQLite 中的状态记录（刻意保留 token_events 历史流量账单）。"""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM session_cache WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM read_states WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM message_dispatches WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM session_preferences WHERE provider=? AND session_id=?", (provider, session_id))
+            if source_path:
+                conn.execute("DELETE FROM file_index_state WHERE source_path=?", (source_path,))
+            else:
+                conn.execute("DELETE FROM file_index_state WHERE provider=? AND session_id=?", (provider, session_id))

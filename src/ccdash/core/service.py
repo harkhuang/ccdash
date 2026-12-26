@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import signal
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..config import CCDashConfig
@@ -239,6 +241,8 @@ class CCDashService:
             custom_title = str(pref.get("custom_title") or "").strip()
             raw_folder = pref.get("folder_id")
             folder_id = raw_folder if (raw_folder and raw_folder in valid_folder_ids) else None
+            trashed_at_ms = int(pref.get("trashed_at_ms") or 0)
+            is_trashed = trashed_at_ms > 0
 
             if custom_title:
                 display_name = custom_title
@@ -258,6 +262,8 @@ class CCDashService:
                 custom_title=custom_title,
                 display_name=display_name,
                 folder_id=folder_id,
+                trashed_at_ms=trashed_at_ms,
+                is_trashed=is_trashed,
                 latest_summary=(
                     parsed.latest_summary
                     if parsed and parsed.latest_summary
@@ -495,3 +501,97 @@ class CCDashService:
             "by_model": data["by_model"],
             "accounting_notes": data["accounting_notes"],
         }
+
+    def trash_session(self, provider: str, session_id: str) -> dict[str, Any]:
+        """软删除：移入回收站；若该会话正在专用 tmux 中运行，一并结束该终端会话释放资源。"""
+        s = self.get_session(provider, session_id)
+        if s is None:
+            self.refresh(full_history=True)
+            s = self.get_session(provider, session_id)
+
+        if s and s.is_online and s.can_jump and s.terminal.tmux_session:
+            self.tmux.run(["kill-session", "-t", f"={s.terminal.tmux_session}"])
+
+        now_ms = int(time.time() * 1000)
+        pref = self.db.upsert_session_preference(provider, session_id, trashed_at_ms=now_ms)
+        if s and (s.latest_completed_msg_id or s.latest_completed_msg_ts_ms > 0):
+            self.read_state_mgr.mark_read_up_to(
+                provider,
+                session_id,
+                message_id=s.latest_completed_msg_id,
+                timestamp_ms=s.latest_completed_msg_ts_ms,
+                ordinal=s.latest_completed_msg_ordinal,
+                source="web:trash",
+            )
+        return pref
+
+    def restore_session(self, provider: str, session_id: str) -> dict[str, Any]:
+        """从回收站恢复对话（原自定义名称与原文件夹分组自动保留）。"""
+        return self.db.upsert_session_preference(provider, session_id, trashed_at_ms=0)
+
+    def delete_session_permanently(self, provider: str, session_id: str) -> dict[str, Any]:
+        """彻底删除：结束在线进程（如有）+ 删除磁盘原 JSONL 日志 + 清理 SQLite 会话缓存。"""
+        s = self.get_session(provider, session_id)
+        if s is None:
+            self.refresh(full_history=True)
+            s = self.get_session(provider, session_id)
+
+        killed_process = False
+        if s and s.is_online:
+            if s.can_jump and s.terminal.tmux_session:
+                self.tmux.run(["kill-session", "-t", f"={s.terminal.tmux_session}"])
+                killed_process = True
+            if s.runtime and s.runtime.pid > 0:
+                live = self.verify_live_process(s.runtime.pid, s.runtime.proc_start)
+                if live is not None:
+                    try:
+                        os.kill(live.pid, signal.SIGTERM)
+                        killed_process = True
+                    except OSError:
+                        pass
+                reg_file = self.claude.sessions_dir / f"{s.runtime.pid}.json"
+                try:
+                    if reg_file.is_file():
+                        reg_file.unlink()
+                except OSError:
+                    pass
+
+        deleted_files: list[str] = []
+        candidates: list[Path] = []
+        if s and s.source_path:
+            candidates.append(Path(s.source_path))
+        found = self.claude._find_session_jsonl(session_id)
+        if found and found not in candidates:
+            candidates.append(found)
+
+        for p in candidates:
+            try:
+                if p.is_file():
+                    p.unlink()
+                    deleted_files.append(str(p))
+            except OSError:
+                pass
+            self.claude._mem_cache.pop(str(p), None)
+
+        self.db.purge_session_records(
+            provider,
+            session_id,
+            source_path=s.source_path if s else None,
+        )
+        return {
+            "ok": True,
+            "provider": provider,
+            "session_id": session_id,
+            "killed_process": killed_process,
+            "deleted_files": deleted_files,
+        }
+
+    def empty_trash(self) -> dict[str, Any]:
+        """清空回收站：批量彻底删除当前回收站内所有对话。"""
+        self.refresh(full_history=True)
+        trashed = [s for s in self._last_sessions if s.is_trashed]
+        deleted_ids: list[str] = []
+        for s in trashed:
+            self.delete_session_permanently(s.provider, s.session_id)
+            deleted_ids.append(s.session_id)
+        return {"ok": True, "deleted_count": len(deleted_ids), "deleted_session_ids": deleted_ids}

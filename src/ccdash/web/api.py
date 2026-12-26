@@ -266,6 +266,28 @@ def create_app(
         pref = svc.db.upsert_session_preference(provider, session_id, **kw)
         return {"ok": True, "preference": pref}
 
+    @app.post("/api/sessions/{provider}/{session_id}/trash")
+    def trash_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        pref = svc.trash_session(provider, session_id)
+        return {"ok": True, "preference": pref}
+
+    @app.post("/api/sessions/{provider}/{session_id}/restore")
+    def restore_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        pref = svc.restore_session(provider, session_id)
+        return {"ok": True, "preference": pref}
+
+    @app.delete("/api/sessions/{provider}/{session_id}")
+    def delete_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        return svc.delete_session_permanently(provider, session_id)
+
+    @app.post("/api/trash/empty")
+    def empty_trash_api(request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        return svc.empty_trash()
+
     @app.get("/api/sessions")
     def list_sessions(
         provider: Optional[str] = Query(default=None),
@@ -575,7 +597,7 @@ def create_app(
                             snap_sig = (
                                 f"{len(sessions)}:{ov['today_tokens']}:{ov['online_sessions']}:"
                                 f"{ov['working_count']}:{ov['waiting_count']}:{ov['unread_count']}:{fld_sig}:"
-                                f"{','.join(s['stable_key'] + ':' + s['status'] + ':' + ('1' if s['is_unread'] else '0') + ':' + (s.get('folder_id') or '') + ':' + (s.get('custom_title') or '') for s in enriched[:60])}"
+                                f"{','.join(s['stable_key'] + ':' + s['status'] + ':' + ('1' if s['is_unread'] else '0') + ':' + ('1' if s.get('is_trashed') else '0') + ':' + (s.get('folder_id') or '') + ':' + (s.get('custom_title') or '') for s in enriched[:60])}"
                             )
                             if snap_sig != last_snap_sig:
                                 last_snap_sig = snap_sig

@@ -209,6 +209,8 @@ class Session:
     custom_title: str = ""
     display_name: str = ""
     folder_id: Optional[str] = None
+    trashed_at_ms: int = 0
+    is_trashed: bool = False
     latest_summary: str = ""
     model: Optional[str] = None
     source_path: Optional[str] = None   # 主 JSONL 路径（若存在）

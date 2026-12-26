@@ -234,7 +234,7 @@ def build_overview_and_trends(
     ctx_ratios: list[float] = []
     max_ctx_tokens = 0
     for s in sessions:
-        if s.provider != Provider.CLAUDE.value:
+        if s.provider != Provider.CLAUDE.value or s.is_trashed:
             continue
         if project_key and s.project_key != project_key:
             continue
@@ -249,6 +249,7 @@ def build_overview_and_trends(
         s
         for s in sessions
         if s.provider == Provider.CLAUDE.value
+        and not s.is_trashed
         and (not project_key or s.project_key == project_key)
         and (allowed_session_ids is None or s.session_id in allowed_session_ids)
     ]
@@ -297,7 +298,7 @@ def aggregate_projects(sessions: list[Session]) -> list[Project]:
     """按工程根目录聚合 Claude 项目视图并计算 Token 占比。"""
     buckets: dict[str, Project] = {}
     for s in sessions:
-        if s.provider != Provider.CLAUDE.value:
+        if s.provider != Provider.CLAUDE.value or s.is_trashed:
             continue
         p = buckets.get(s.project_key)
         if p is None:

@@ -60,6 +60,7 @@ interface Props {
   onDeleteFolder: (folderId: string) => Promise<void>
   onRenameSession: (s: Session, customTitle: string) => Promise<void>
   onMoveSession: (s: Session, folderId: string | null) => Promise<void>
+  onTrashSession: (s: Session) => Promise<void>
 }
 
 interface TurnGroup {
@@ -269,6 +270,7 @@ export const MessagesPage: React.FC<Props> = ({
   onDeleteFolder,
   onRenameSession,
   onMoveSession,
+  onTrashSession,
 }) => {
   // 筛选状态：全部 / 在线 / 未读 + 搜索 + 工程
   const [search, setSearch] = useState('')
@@ -1000,6 +1002,17 @@ export const MessagesPage: React.FC<Props> = ({
                   title="移动到文件夹"
                 >
                   <FolderInput className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onTrashSession(s)
+                  }}
+                  className="rounded p-1 text-[#8fa1b0] hover:bg-rose-950/60 hover:text-rose-300"
+                  title="移入回收站"
+                >
+                  <Trash2 className="h-3 w-3" />
                 </button>
               </div>
             </>
