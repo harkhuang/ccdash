@@ -707,13 +707,19 @@ def create_app(
             },
         )
 
-    # 挂载构建好的前端静态资源（若存在）
+    # 挂载构建好的前端静态资源（支持离线包 CCDASH_WEB_DIST、工作目录与源码仓库）
     dist_dir = static_dir
     if dist_dir is None:
-        # 自动定位仓库内的 web/dist
-        candidate = Path(__file__).resolve().parents[3] / "web" / "dist"
-        if candidate.is_dir():
-            dist_dir = candidate
+        env_dist = os.environ.get("CCDASH_WEB_DIST", "").strip()
+        candidates = []
+        if env_dist:
+            candidates.append(Path(env_dist).expanduser())
+        candidates.append(Path.cwd() / "web" / "dist")
+        candidates.append(Path(__file__).resolve().parents[3] / "web" / "dist")
+        for candidate in candidates:
+            if candidate.is_dir():
+                dist_dir = candidate
+                break
 
     if dist_dir and dist_dir.is_dir():
         assets_dir = dist_dir / "assets"

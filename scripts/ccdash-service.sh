@@ -8,7 +8,11 @@ LOG_FILE="$DATA_DIR/web.log"
 HOST="${CCDASH_WEB_HOST:-0.0.0.0}"
 PORT="${CCDASH_WEB_PORT:-}"
 PASSWORD="${CCDASH_WEB_PASSWORD:-}"
-PY_BIN="$ROOT_DIR/.venv/bin/python"
+if [ -x "$ROOT_DIR/runtime/python/bin/python3" ]; then
+  PY_BIN="$ROOT_DIR/runtime/python/bin/python3"
+else
+  PY_BIN="$ROOT_DIR/.venv/bin/python"
+fi
 UNIT_NAME="ccdash-web.service"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_FILE="$UNIT_DIR/$UNIT_NAME"
