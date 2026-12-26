@@ -221,3 +221,58 @@ def test_session_trash_restore_permanent_delete_and_empty_trash(isolated_config)
     assert r_empty.json()["deleted_count"] == 1
     assert not p2.exists()
     assert client.get("/api/bootstrap").json()["sessions"] == []
+
+
+def test_web_password_auth_protection(isolated_config):
+    """验证启动密码保护：未登录拦截 API/WS 且不泄露 write_token，正确密码登录后放行，退出登录立即失效。"""
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    svc = CCDashService(isolated_config, proc_scanner=lambda: [], tmux_controller=DummyTmux())
+    app = create_app(isolated_config, service=svc, write_token="pwd-tok", web_password="my-secret-password")
+    client = TestClient(app)
+
+    # 1. 健康检查与登录状态可匿名访问，但显示需要密码且不泄露 write_token
+    assert client.get("/api/health").status_code == 200
+    st = client.get("/api/auth/status").json()
+    assert st == {"password_required": True, "authenticated": False, "write_token": None}
+
+    # 2. 未登录访问核心 API 均返回 401
+    assert client.get("/api/bootstrap").status_code == 401
+    assert client.get("/api/analytics").status_code == 401
+    assert client.post("/api/folders", headers={"X-CCDash-Token": "pwd-tok", "Origin": "http://127.0.0.1:18799"}, json={"name": "hack"}).status_code == 401
+
+    # 3. 未登录连接 PTY WebSocket 被拒绝（4401）
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/api/sessions/claude/any-sid/pty"):
+            pass
+    assert exc_info.value.code == 4401
+
+    # 4. 错误密码登录返回 401
+    r_bad = client.post("/api/auth/login", json={"password": "wrong"})
+    assert r_bad.status_code == 401
+
+    # 5. 正确密码登录成功并下发 HttpOnly Cookie 与 write_token
+    r_ok = client.post("/api/auth/login", json={"password": "my-secret-password"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["ok"] is True
+    assert body["write_token"] == "pwd-tok"
+    assert "ccdash_auth" in client.cookies
+
+    # 6. 登录后可正常访问状态、总览与写接口
+    st2 = client.get("/api/auth/status").json()
+    assert st2["authenticated"] is True
+    assert st2["write_token"] == "pwd-tok"
+    assert client.get("/api/bootstrap").status_code == 200
+    r_fld = client.post(
+        "/api/folders",
+        headers={"X-CCDash-Token": "pwd-tok", "Origin": "http://127.0.0.1:18799"},
+        json={"name": "多人隔离组"},
+    )
+    assert r_fld.status_code == 200
+
+    # 7. 退出登录后 Cookie 失效，再次访问被 401 拦截
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/bootstrap").status_code == 401
+    assert client.get("/api/auth/status").json()["authenticated"] is False

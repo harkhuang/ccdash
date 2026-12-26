@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import hmac
 import html
 import json
@@ -63,6 +64,13 @@ class UpdateFolderRequest(BaseModel):
 class UpdateSessionMetaRequest(BaseModel):
     custom_title: Optional[str] = None
     folder_id: Optional[str] = None
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+AUTH_COOKIE_NAME = "ccdash_auth"
 
 
 def _is_trusted_origin(url_value: str, request_host: str = "") -> bool:
@@ -152,14 +160,32 @@ def create_app(
     service: Optional[CCDashService] = None,
     static_dir: Optional[Path] = None,
     write_token: Optional[str] = None,
+    web_password: Optional[str] = None,
 ) -> FastAPI:
     cfg = config or CCDashConfig.from_env()
     svc = service or CCDashService(cfg)
     ssh_target = os.environ.get("CCDASH_SSH_TARGET", f"{getpass.getuser()}@{socket.gethostname()}")
     api_write_token = write_token or os.environ.get("CCDASH_WEB_WRITE_TOKEN") or _load_or_create_write_token(cfg)
+    effective_password = (cfg.web_password if web_password is None else web_password).strip()
+    auth_cookie_sig = (
+        hmac.new(
+            api_write_token.encode("utf-8"),
+            f"ccdash-auth:{effective_password}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if effective_password
+        else ""
+    )
+
+    def _is_authenticated_cookies(cookies: dict[str, str]) -> bool:
+        if not effective_password:
+            return True
+        provided = (cookies.get(AUTH_COOKIE_NAME) or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, auth_cookie_sig)
 
     app = FastAPI(title="CCDash API", version=__version__)
     app.state.write_token = api_write_token
+    app.state.password_required = bool(effective_password)
     resume_lock = threading.Lock()
     app.add_middleware(
         CORSMiddleware,
@@ -174,6 +200,51 @@ def create_app(
         allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "X-CCDash-Token"],
     )
+
+    _PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+    @app.middleware("http")
+    async def password_auth_middleware(request: Request, call_next):
+        if effective_password and request.url.path.startswith("/api/"):
+            if request.url.path not in _PUBLIC_API_PATHS and request.method != "OPTIONS":
+                if not _is_authenticated_cookies(request.cookies):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "需要输入访问密码登录", "code": "auth_required"},
+                    )
+        return await call_next(request)
+
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        authed = _is_authenticated_cookies(request.cookies)
+        return {
+            "password_required": bool(effective_password),
+            "authenticated": authed,
+            "write_token": api_write_token if authed else None,
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(req: LoginRequest) -> JSONResponse:
+        if not effective_password:
+            return JSONResponse({"ok": True, "password_required": False, "write_token": api_write_token})
+        if not hmac.compare_digest((req.password or "").strip(), effective_password):
+            return JSONResponse(status_code=401, content={"ok": False, "detail": "访问密码错误"})
+        resp = JSONResponse({"ok": True, "password_required": True, "write_token": api_write_token})
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=auth_cookie_sig,
+            httponly=True,
+            samesite="lax",
+            max_age=30 * 24 * 3600,
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+        return resp
 
     def _enrich_session(sess_obj: Optional[Session], s_dict: dict[str, Any], *, live_verify: bool = False) -> dict[str, Any]:
         s_dict["entry"] = _build_entry_command(s_dict, ssh_target)
@@ -440,6 +511,10 @@ def create_app(
             await websocket.close(code=4403)
             return
 
+        if not _is_authenticated_cookies(websocket.cookies):
+            await websocket.close(code=4401)
+            return
+
         provided_tok = (token or websocket.headers.get("x-ccdash-token") or "").strip()
         if not provided_tok or not hmac.compare_digest(provided_tok, api_write_token):
             await websocket.close(code=4401)
@@ -648,18 +723,19 @@ def create_app(
         index_html = dist_dir / "index.html"
 
         @app.get("/{full_path:path}")
-        def serve_spa(full_path: str):
+        def serve_spa(full_path: str, request: Request):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found")
             if index_html.is_file():
                 page = index_html.read_text(encoding="utf-8")
-                token_meta = (
-                    '<meta name="ccdash-write-token" content="'
-                    + html.escape(api_write_token, quote=True)
-                    + '" />'
-                )
-                if "</head>" in page:
-                    page = page.replace("</head>", token_meta + "</head>", 1)
+                if _is_authenticated_cookies(request.cookies):
+                    token_meta = (
+                        '<meta name="ccdash-write-token" content="'
+                        + html.escape(api_write_token, quote=True)
+                        + '" />'
+                    )
+                    if "</head>" in page:
+                        page = page.replace("</head>", token_meta + "</head>", 1)
                 return HTMLResponse(
                     content=page,
                     headers={

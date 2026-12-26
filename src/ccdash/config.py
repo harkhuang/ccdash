@@ -18,6 +18,7 @@ class CCDashConfig:
     tmux_socket: str
     web_host: str
     web_port: int
+    web_password: str = ""
 
     @classmethod
     def from_env(cls) -> "CCDashConfig":
@@ -31,6 +32,7 @@ class CCDashConfig:
         tmux_socket = os.environ.get("CCDASH_TMUX_SOCKET", "ccdash").strip() or "ccdash"
         web_host = os.environ.get("CCDASH_WEB_HOST", "0.0.0.0").strip() or "0.0.0.0"
         web_port = int(os.environ.get("CCDASH_WEB_PORT", "18799"))
+        web_password = os.environ.get("CCDASH_WEB_PASSWORD", "").strip()
 
         return cls(
             home_dir=home_dir,
@@ -40,6 +42,7 @@ class CCDashConfig:
             tmux_socket=tmux_socket,
             web_host=web_host,
             web_port=web_port,
+            web_password=web_password,
         )
 
     def ensure_dirs(self) -> None:

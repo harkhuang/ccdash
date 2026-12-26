@@ -27,8 +27,56 @@ export function getWriteToken(): string {
   return cachedWriteToken
 }
 
+export class AuthRequiredError extends Error {
+  constructor(message = '需要输入访问密码登录') {
+    super(message)
+    this.name = 'AuthRequiredError'
+  }
+}
+
+export interface AuthStatus {
+  password_required: boolean
+  authenticated: boolean
+  write_token?: string | null
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const res = await fetch('/api/auth/status')
+  if (!res.ok) throw new Error(`检查登录状态失败 (${res.status})`)
+  const data: AuthStatus = await res.json()
+  if (data.write_token) setWriteToken(data.write_token)
+  return data
+}
+
+export async function loginWithPassword(password: string): Promise<AuthStatus> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  let body: Record<string, unknown> = {}
+  try {
+    body = await res.json()
+  } catch {
+    body = {}
+  }
+  if (!res.ok) {
+    const detail = typeof body.detail === 'string' ? body.detail : `登录失败 (${res.status})`
+    throw new Error(detail)
+  }
+  const data = body as unknown as AuthStatus
+  if (data.write_token) setWriteToken(data.write_token)
+  return data
+}
+
+export async function logoutAuth(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST' })
+  cachedWriteToken = ''
+}
+
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
   const res = await fetch('/api/bootstrap')
+  if (res.status === 401) throw new AuthRequiredError('需要输入访问密码登录')
   if (!res.ok) throw new Error(`加载总览失败 (${res.status})`)
   const data: BootstrapPayload = await res.json()
   if (data.write_token) setWriteToken(data.write_token)

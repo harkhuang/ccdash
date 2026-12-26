@@ -23,14 +23,19 @@
 ```bash
 git clone https://github.com/harkhuang/ccdash.git ~/ccdash
 cd ~/ccdash
+
+# 默认无密码监听 18799 端口
 bash scripts/install-remote.sh
+
+# 多人使用推荐：指定独立端口与访问密码
+bash scripts/install-remote.sh --port 18800 --password 你的密码
 ```
 
 安装脚本依次执行：
 1. 在 `~/ccdash/.venv` 安装 Python 依赖，生成 `~/.local/bin/ccdash`；
 2. 执行 `ccdash setup`，在 `~/.local/share/ccdash/shims/claude` 安装共享 shim，并幂等写入 `~/.bashrc`（若 `.bashrc` 内含 `exec zsh`，自动插入在其之前）与 `~/.zshrc`；
 3. 构建 `web/dist` 前端静态资源；
-4. 安装并启用 `systemd --user` 单元 `~/.config/systemd/user/ccdash-web.service`，同时开启用户级 `loginctl enable-linger`，立即启动 Web 服务（监听 `0.0.0.0:18799`）。
+4. 安装并启用 `systemd --user` 单元 `~/.config/systemd/user/ccdash-web.service`（权限 `0600`，安全保存密码环境变量），同时开启用户级 `loginctl enable-linger`，立即启动 Web 服务（默认监听 `0.0.0.0:18799`）。
 
 ### 2.2 验证开机即用状态
 
@@ -117,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -RemoteHo
 
 ## 4. 运维与排障
 
-### 4.1 服务管理命令
+### 4.1 服务管理与多人端口/密码配置
 
 ```bash
 # 查看状态与健康检查
@@ -132,11 +137,20 @@ bash ~/ccdash/scripts/ccdash-service.sh restart
 bash ~/ccdash/scripts/ccdash-service.sh logs
 ```
 
-自定义端口或监听地址（默认 `0.0.0.0:18799`）：
+**修改端口与设置/更改启动密码（立即生效并持久化到开机自启）**：
 
 ```bash
-CCDASH_WEB_HOST=127.0.0.1 CCDASH_WEB_PORT=18799 bash ~/ccdash/scripts/ccdash-service.sh restart
+# 设置独立端口与启动密码（多人共用同一台服务器时，每位用户分配不同端口与密码即可）
+bash ~/ccdash/scripts/ccdash-service.sh restart --port 18800 --password 你的访问密码
+
+# 取消密码保护（恢复无密码模式）
+bash ~/ccdash/scripts/ccdash-service.sh restart --port 18800 --password ""
+
+# 前台临时调试启动
+ccdash web --host 0.0.0.0 --port 18800 --password 你的访问密码
 ```
+
+> 启用密码后，所有 `/api/*` 接口、实时事件流与终端 WebSocket 连接均会强制校验密码会话 Cookie；浏览器首次打开会弹出简洁的密码解锁界面，登录状态默认保持 30 天，左侧导航栏底部可随时点击 **退出** 锁定。密码变更后旧浏览器的登录态会自动失效。
 
 ### 4.2 常见问题
 

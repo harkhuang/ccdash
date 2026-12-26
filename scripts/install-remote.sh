@@ -6,6 +6,32 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV_DIR="$ROOT_DIR/.venv"
 BIN_DIR="$HOME/.local/bin"
 
+HOST="${CCDASH_WEB_HOST:-0.0.0.0}"
+PORT="${CCDASH_WEB_PORT:-18799}"
+PASSWORD="${CCDASH_WEB_PASSWORD:-}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host)
+      HOST="$2"
+      shift 2
+      ;;
+    --port|-p)
+      PORT="$2"
+      shift 2
+      ;;
+    --password|--pwd)
+      PASSWORD="$2"
+      shift 2
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      echo "用法: $0 [--host 0.0.0.0] [--port 18799] [--password 访问密码]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 echo "[CCDash] 安装目录: $ROOT_DIR"
 mkdir -p "$BIN_DIR" "$HOME/.local/share/ccdash"
 
@@ -50,9 +76,15 @@ if [ -d "$ROOT_DIR/web" ] && command -v npm >/dev/null 2>&1; then
   )
 fi
 
-# 5. 安装 systemd --user 开机自启服务并立即启动（默认监听 0.0.0.0:18799）
+# 5. 安装 systemd --user 开机自启服务并立即启动
 chmod +x "$ROOT_DIR/scripts/ccdash-service.sh" "$ROOT_DIR/scripts/uninstall-remote.sh"
-"$ROOT_DIR/scripts/ccdash-service.sh" restart
+CCDASH_WEB_HOST="$HOST" CCDASH_WEB_PORT="$PORT" CCDASH_WEB_PASSWORD="$PASSWORD" \
+  "$ROOT_DIR/scripts/ccdash-service.sh" restart
 
 echo "[CCDash] 安装完成且已开启开机自启！"
-echo "[CCDash] 新开终端直接运行 claude，浏览器打开 http://<主机IP>:18799 即可使用。"
+if [ -n "$PASSWORD" ]; then
+  echo "[CCDash] 访问地址: http://<主机IP>:$PORT（已启用密码保护）"
+else
+  echo "[CCDash] 访问地址: http://<主机IP>:$PORT（无密码模式；如需加密请传 --password）"
+fi
+echo "[CCDash] 新开终端直接运行 claude 即可自动同步。"

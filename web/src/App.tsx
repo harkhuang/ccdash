@@ -3,16 +3,22 @@ import {
   Activity,
   BarChart3,
   FolderTree,
+  Lock,
+  LogOut,
   RefreshCw,
   Terminal,
 } from 'lucide-react'
 import {
+  AuthRequiredError,
   createFolderApi,
   deleteFolderApi,
   deleteSessionPermanentlyApi,
   emptyTrashApi,
+  fetchAuthStatus,
   fetchBootstrap,
   fmtTokens,
+  loginWithPassword,
+  logoutAuth,
   markSessionRead,
   restoreSessionApi,
   trashSessionApi,
@@ -35,12 +41,34 @@ export function getSessionDisplayName(s: Session): string {
 }
 
 export default function App() {
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'ready'>('checking')
+  const [passwordRequired, setPasswordRequired] = useState(false)
+  const [loginPassword, setLoginPassword] = useState('')
+  const [loginError, setLoginError] = useState<string | null>(null)
+  const [loginBusy, setLoginBusy] = useState(false)
+
   const [page, setPage] = useState<NavPage>('sessions')
   const [data, setData] = useState<BootstrapPayload | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
   const [sseDisconnectedOnce, setSseDisconnectedOnce] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    fetchAuthStatus()
+      .then((st) => {
+        if (cancelled) return
+        setPasswordRequired(Boolean(st.password_required))
+        setAuthState(st.authenticated ? 'ready' : 'locked')
+      })
+      .catch(() => {
+        if (!cancelled) setAuthState('ready')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -51,11 +79,18 @@ export default function App() {
       })
       setError(null)
     } catch (e) {
+      if (e instanceof AuthRequiredError) {
+        setPasswordRequired(true)
+        setData(null)
+        setAuthState('locked')
+        return
+      }
       setError(e instanceof Error ? e.message : '加载失败')
     }
   }, [])
 
   useEffect(() => {
+    if (authState !== 'ready') return
     loadBootstrap()
     let hadDisconnect = false
     const es = new EventSource('/api/stream')
@@ -96,7 +131,36 @@ export default function App() {
       }
     }
     return () => es.close()
-  }, [loadBootstrap])
+  }, [authState, loadBootstrap])
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (loginBusy) return
+    setLoginBusy(true)
+    setLoginError(null)
+    try {
+      await loginWithPassword(loginPassword)
+      setLoginPassword('')
+      setAuthState('ready')
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : '密码错误')
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  const handleLogout = async () => {
+    try {
+      await logoutAuth()
+    } catch {
+      // ignore
+    }
+    setData(null)
+    setSseConnected(false)
+    setSseDisconnectedOnce(false)
+    setLoginError(null)
+    setAuthState('locked')
+  }
 
   // 点击或打开任意对话框即刻将其标记为已读（0ms 乐观清除未读 + 同步持久化后端）
   const acknowledgeSessionImmediate = useCallback((s: Session) => {
@@ -408,6 +472,66 @@ export default function App() {
 
   const isWorkspacePage = page === 'messages'
 
+  if (authState === 'checking') {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#090d16] text-xs text-slate-400">
+        正在连接 CCDash...
+      </div>
+    )
+  }
+
+  if (authState === 'locked') {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#090d16] px-4 text-slate-200">
+        <form
+          onSubmit={handleLoginSubmit}
+          className="w-full max-w-sm rounded-xl border border-slate-800/90 bg-[#0b101b] p-6 shadow-2xl"
+        >
+          <div className="mb-5 flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-500 font-mono text-sm font-extrabold text-slate-950">
+              CC
+            </div>
+            <div>
+              <h1 className="text-base font-bold tracking-tight text-white">CCDash</h1>
+              <p className="text-xs text-slate-400">请输入启动密码以访问工作台</p>
+            </div>
+          </div>
+
+          <label className="mb-1.5 block text-xs text-slate-400" htmlFor="ccdash-login-pwd">
+            访问密码
+          </label>
+          <div className="relative">
+            <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <input
+              id="ccdash-login-pwd"
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              placeholder="输入访问密码"
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 py-2.5 pl-9 pr-3 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/40"
+            />
+          </div>
+
+          {loginError && (
+            <div className="mt-2.5 rounded-md border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs text-red-300">
+              {loginError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loginBusy || !loginPassword}
+            className="mt-4 w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {loginBusy ? '验证中...' : '解锁进入'}
+          </button>
+        </form>
+      </div>
+    )
+  }
+
   return (
     <div className="flex h-[100dvh] w-full overflow-hidden bg-[#090d16] text-slate-200">
       {/* 全局最左侧固定导航栏：永久常驻 */}
@@ -485,8 +609,21 @@ export default function App() {
               今日 {fmtTokens(data.overview.today_tokens)} · 在线 {data.overview.online_sessions}
             </div>
           )}
-          <div className="truncate font-mono text-[10px] text-slate-600">
-            {data?.host || 'local'} · v{data?.version || '2.0.0'}
+          <div className="flex items-center justify-between gap-2">
+            <div className="truncate font-mono text-[10px] text-slate-600">
+              {data?.host || 'local'} · v{data?.version || '2.0.0'}
+            </div>
+            {passwordRequired && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                title="锁定并退出登录"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>退出</span>
+              </button>
+            )}
           </div>
         </div>
       </aside>

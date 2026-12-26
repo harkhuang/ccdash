@@ -6,11 +6,47 @@ DATA_DIR="${CCDASH_DATA_DIR:-$HOME/.local/share/ccdash}"
 PID_FILE="$DATA_DIR/web.pid"
 LOG_FILE="$DATA_DIR/web.log"
 HOST="${CCDASH_WEB_HOST:-0.0.0.0}"
-PORT="${CCDASH_WEB_PORT:-18799}"
+PORT="${CCDASH_WEB_PORT:-}"
+PASSWORD="${CCDASH_WEB_PASSWORD:-}"
 PY_BIN="$ROOT_DIR/.venv/bin/python"
 UNIT_NAME="ccdash-web.service"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_FILE="$UNIT_DIR/$UNIT_NAME"
+
+ACTION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host)
+      HOST="$2"
+      shift 2
+      ;;
+    --port|-p)
+      PORT="$2"
+      shift 2
+      ;;
+    --password|--pwd)
+      PASSWORD="$2"
+      shift 2
+      ;;
+    start|stop|restart|status|logs|install-autostart|remove-autostart)
+      ACTION="$1"
+      shift
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      echo "用法: $0 {start|stop|restart|status|logs|install-autostart|remove-autostart} [--host 0.0.0.0] [--port 18799] [--password 密码]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+ACTION="${ACTION:-status}"
+if [ -z "$PORT" ]; then
+  if [ -f "$UNIT_FILE" ]; then
+    PORT="$(grep -E '^Environment="CCDASH_WEB_PORT=' "$UNIT_FILE" | head -n1 | sed -E 's/.*CCDASH_WEB_PORT=([^"]*)".*/\1/' || true)"
+  fi
+  PORT="${PORT:-18799}"
+fi
 
 mkdir -p "$DATA_DIR"
 
@@ -25,6 +61,8 @@ install_autostart() {
   fi
 
   mkdir -p "$UNIT_DIR"
+  local escaped_pwd
+  escaped_pwd="$(printf '%s' "$PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
   cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=CCDash Web Service (Claude Code Native Sync)
@@ -37,13 +75,16 @@ WorkingDirectory=$ROOT_DIR
 Environment="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="CCDASH_WEB_HOST=$HOST"
 Environment="CCDASH_WEB_PORT=$PORT"
+Environment="CCDASH_WEB_PASSWORD=$escaped_pwd"
 ExecStart=$PY_BIN -m ccdash.cli web --host $HOST --port $PORT
 Restart=always
 RestartSec=2
+TimeoutStopSec=3
 
 [Install]
 WantedBy=default.target
 EOF
+  chmod 600 "$UNIT_FILE"
 
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT_NAME" >/dev/null
@@ -107,10 +148,12 @@ start_svc() {
   fi
 
   cleanup_legacy_procs
-  setsid nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
+  CCDASH_WEB_PASSWORD="$PASSWORD" setsid nohup "$PY_BIN" -m ccdash.cli web --host "$HOST" --port "$PORT" >>"$LOG_FILE" 2>&1 </dev/null &
   echo $! > "$PID_FILE"
   if wait_healthy; then
-    echo "[CCDash Web] 已启动 (PID $(cat "$PID_FILE"), http://$HOST:$PORT)"
+    local auth_note="无密码模式"
+    [ -n "$PASSWORD" ] && auth_note="已启用密码保护"
+    echo "[CCDash Web] 已启动 (PID $(cat "$PID_FILE"), http://$HOST:$PORT, $auth_note)"
     return 0
   fi
   echo "[CCDash Web] 启动超时，请检查日志: $LOG_FILE" >&2
@@ -134,7 +177,9 @@ restart_svc() {
     fi
     systemctl --user restart "$UNIT_NAME"
     if wait_healthy; then
-      echo "[CCDash Web] 已重启并开机自启 (systemd: $UNIT_NAME, http://$HOST:$PORT)"
+      local auth_note="无密码模式"
+      [ -n "$PASSWORD" ] && auth_note="已启用密码保护"
+      echo "[CCDash Web] 已重启并开机自启 (systemd: $UNIT_NAME, http://$HOST:$PORT, $auth_note)"
       return 0
     fi
     echo "[CCDash Web] 重启超时，请查看日志: journalctl --user -u $UNIT_NAME -n 50" >&2
@@ -157,7 +202,7 @@ status_svc() {
   return 1
 }
 
-case "${1:-status}" in
+case "$ACTION" in
   install-autostart) install_autostart ;;
   remove-autostart) remove_autostart ;;
   start) start_svc ;;
@@ -172,7 +217,7 @@ case "${1:-status}" in
     fi
     ;;
   *)
-    echo "用法: $0 {start|stop|restart|status|logs|install-autostart|remove-autostart}" >&2
+    echo "用法: $0 {start|stop|restart|status|logs|install-autostart|remove-autostart} [--host 0.0.0.0] [--port 18799] [--password 密码]" >&2
     exit 2
     ;;
 esac

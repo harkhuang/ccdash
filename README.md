@@ -24,8 +24,9 @@ CCDash 让**命令行终端**与 **Web 浏览器**共享同一个原生的 **Cla
   - 4 张核心流量指标卡（今日总流量、输入/输出构成、缓存命中率、近 7 日累计）；
   - 带即时悬浮数值提示的今日 24 小时 / 近 7 日趋势图；
   - 支持按**文件夹分组**、工程、对话排行与模型明细查看消耗，点击排行对话直接跳转。
-- **开机即用**
-  - 通过 Linux `systemd --user` + `loginctl enable-linger` 自动注册开机自启服务，服务器重启后无需登录 SSH 自动运行。
+- **开机即用与多人隔离**
+  - 通过 Linux `systemd --user` + `loginctl enable-linger` 自动注册开机自启服务，服务器重启后无需登录 SSH 自动运行；
+  - 支持自定义**启动端口**与**访问密码**，同一台服务器多位成员可各自运行独立端口与独立密码的实例，互不干扰。
 
 ---
 
@@ -36,10 +37,14 @@ CCDash 让**命令行终端**与 **Web 浏览器**共享同一个原生的 **Cla
 ```bash
 git clone https://github.com/harkhuang/ccdash.git ~/ccdash
 cd ~/ccdash
+# 默认无密码监听 18799 端口
 bash scripts/install-remote.sh
+
+# 推荐（多人共用服务器时）：指定独立端口与启动密码
+bash scripts/install-remote.sh --port 18800 --password 你的密码
 ```
 
-脚本自动完成：创建 Python 环境 → 安装 `ccdash` 命令与 `claude` 无感共享 shim（写入 `~/.bashrc` / `~/.zshrc`）→ 构建 Web 前端 → 注册并启动 `systemd --user` 开机自启服务（默认监听 `0.0.0.0:18799`）。
+脚本自动完成：创建 Python 环境 → 安装 `ccdash` 命令与 `claude` 无感共享 shim（写入 `~/.bashrc` / `~/.zshrc`）→ 构建 Web 前端 → 注册并启动 `systemd --user` 开机自启服务（默认监听 `0.0.0.0:18799`，密码以 `0600` 权限写入用户服务配置，不在进程参数中明文暴露）。
 
 ### 2. 日常使用
 
@@ -60,5 +65,7 @@ bash scripts/install-remote.sh
 | `ccdash ls` | 查看当前正在运行的共享 Claude 会话 |
 | `ccdash attach [名称]` | 在另一个命令行终端加入同一个运行中的 Claude 会话（`Ctrl-b d` 脱离） |
 | `CCDASH_BYPASS=1 claude` | 单次临时绕过共享，纯独立运行 |
+| `bash scripts/ccdash-service.sh restart --port 18800 --password 密码` | 修改监听端口与访问密码并重启开机自启服务 |
+| `ccdash web --port 18800 --password 密码` | 前台手动指定端口与密码启动 Web 服务 |
 | `bash scripts/ccdash-service.sh status` | 查看开机自启与 Web 服务状态（支持 `start/stop/restart/logs`） |
 | `bash scripts/uninstall-remote.sh` | 安全卸载服务与 shim（不终止正在运行的 Claude 会话） |

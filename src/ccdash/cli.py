@@ -20,12 +20,19 @@ from .config import CCDashConfig
 from .tmux_ctrl.launcher import PROVIDERS, cmd_attach, cmd_ls, run_agent, setup
 
 
-def _cmd_web(config: CCDashConfig, host: str, port: int) -> int:
+def _cmd_web(config: CCDashConfig, host: str, port: int, password: Optional[str]) -> int:
     import uvicorn
 
     from .web.api import create_app
 
-    uvicorn.run(create_app(config), host=host, port=port, log_level="info")
+    effective_pwd = config.web_password if password is None else password.strip()
+    uvicorn.run(
+        create_app(config, web_password=effective_pwd),
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=2,
+    )
     return 0
 
 
@@ -47,9 +54,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("ls", help="列出共享中的 Claude 会话")
     p_att = sub.add_parser("attach", help="在当前终端加入共享会话")
     p_att.add_argument("name", nargs="?")
-    p_web = sub.add_parser("web", help="启动 Web 服务（默认仅 127.0.0.1）")
-    p_web.add_argument("--host", default=config.web_host)
-    p_web.add_argument("--port", type=int, default=config.web_port)
+    p_web = sub.add_parser("web", help="启动 Web 服务（支持指定端口与访问密码）")
+    p_web.add_argument("--host", default=config.web_host, help="监听地址（默认 0.0.0.0）")
+    p_web.add_argument("--port", "-p", type=int, default=config.web_port, help="监听端口（默认 18799）")
+    p_web.add_argument("--password", "--pwd", default=None, help="访问密码（留空或省略则不启用密码保护）")
 
     ns = parser.parse_args(args_in)
     if ns.cmd == "setup":
@@ -58,7 +66,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_ls(config)
     if ns.cmd == "attach":
         return cmd_attach(config, ns.name)
-    return _cmd_web(config, host=ns.host, port=ns.port)
+    return _cmd_web(config, host=ns.host, port=ns.port, password=ns.password)
 
 
 if __name__ == "__main__":
