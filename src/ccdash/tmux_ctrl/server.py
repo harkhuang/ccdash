@@ -44,8 +44,34 @@ class TmuxController:
         self.config = config
         self.socket = config.tmux_socket
 
+    def _resolve_tmux_bin(self) -> str:
+        home = self.config.home_dir
+        for cand in (
+            home / ".local" / "tmux" / "bin" / "tmux",
+            home / ".local" / "bin" / "tmux",
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return shutil.which("tmux") or "tmux"
+
+    def build_client_env(self, base: Optional[dict[str, str]] = None) -> dict[str, str]:
+        """构造包含离线 bundle231 tmux 所需 TERMINFO 与 LD_LIBRARY_PATH 的自愈运行环境。"""
+        env = dict(os.environ if base is None else base)
+        home = self.config.home_dir
+        tinfo = home / ".local" / "tmux" / "share" / "terminfo"
+        tlib = home / ".local" / "tmux" / "lib"
+        if (tinfo / "x" / "xterm-256color").is_file():
+            env.setdefault("TERMINFO", str(tinfo))
+            env.setdefault("TERMINFO_DIRS", f"{tinfo}:/usr/share/terminfo:/lib/terminfo")
+        if tlib.is_dir():
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            parts = [p for p in cur_ld.split(":") if p]
+            if str(tlib) not in parts:
+                env["LD_LIBRARY_PATH"] = ":".join([str(tlib), *parts])
+        return env
+
     def _base_cmd(self) -> list[str]:
-        tmux_bin = shutil.which("tmux") or "tmux"
+        tmux_bin = self._resolve_tmux_bin()
         return [tmux_bin, "-u", "-L", self.socket, "-f", "/dev/null"]
 
     def run(self, args: list[str], *, check: bool = False, timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
@@ -56,6 +82,7 @@ class TmuxController:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env=self.build_client_env(),
             )
         except FileNotFoundError as exc:
             raise TmuxError("未找到 tmux 命令，请确认服务器已安装 tmux >= 3.0") from exc
@@ -216,6 +243,7 @@ class TmuxController:
                 capture_output=True,
                 text=True,
                 timeout=5.0,
+                env=self.build_client_env(),
             )
         except Exception as exc:
             return False, f"tmux load-buffer 异常: {exc}"

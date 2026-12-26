@@ -50,16 +50,227 @@ def _is_shim(path: str) -> bool:
         return False
 
 
-def resolve_real_binary(provider: str, config: CCDashConfig) -> Optional[str]:
-    """在 PATH 中找到真实可执行文件（跳过 ccdash 自己的 shim 目录）。"""
+def resolve_real_binary(provider: str, config: CCDashConfig, search_path: Optional[str] = None) -> Optional[str]:
+    """在 PATH（及常见用户级安装目录兜底）中找到真实可执行文件（跳过 ccdash 自己的 shim 目录）。"""
     sdir = os.path.realpath(str(shim_dir(config)))
-    for entry in os.environ.get("PATH", "").split(os.pathsep):
-        if not entry or os.path.realpath(entry) == sdir:
+    raw_path = search_path if search_path is not None else os.environ.get("PATH", "")
+    extra_dirs: list[str] = []
+    nvm_vers = config.home_dir / ".nvm" / "versions" / "node"
+    if nvm_vers.is_dir():
+        for d in sorted(nvm_vers.iterdir(), reverse=True):
+            if (d / "bin").is_dir():
+                extra_dirs.append(str(d / "bin"))
+    extra_dirs.extend(
+        [
+            str(config.home_dir / ".local" / "bin"),
+            str(config.home_dir / ".bun" / "bin"),
+            str(config.home_dir / ".npm-global" / "bin"),
+            "/usr/local/bin",
+            "/usr/bin",
+        ]
+    )
+    for entry in [*raw_path.split(os.pathsep), *extra_dirs]:
+        if not entry:
+            continue
+        try:
+            if os.path.realpath(entry) == sdir:
+                continue
+        except OSError:
             continue
         cand = os.path.join(entry, provider)
         if os.path.isfile(cand) and os.access(cand, os.X_OK) and not _is_shim(cand):
             return cand
     return None
+
+
+_EXPORT_LINE_RE = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_HARVEST_PREFIXES = (
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OPENAI_",
+    "AWS_",
+    "VERTEX_",
+    "GOOGLE_",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "NODE_",
+    "NVM_",
+    "SSL_",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "DISABLE_",
+)
+
+
+def _parse_shell_rc_exports(config: CCDashConfig, seed_env: dict[str, str]) -> dict[str, str]:
+    """轻量解析用户 shell 配置文件中的 export 语句（<2ms，绝不阻塞或触发交互插件卡死）。"""
+    env_acc = dict(seed_env)
+    home = str(config.home_dir)
+    env_acc.setdefault("HOME", home)
+    rc_names = (".profile", ".bash_profile", ".bashrc", ".zshenv", ".zprofile", ".zshrc")
+    extracted: dict[str, str] = {}
+
+    for name in rc_names:
+        rc_file = config.home_dir / name
+        if not rc_file.is_file():
+            continue
+        try:
+            content = rc_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for raw_line in content.splitlines():
+            m = _EXPORT_LINE_RE.match(raw_line)
+            if not m:
+                continue
+            key, val = m.group(1), m.group(2).strip()
+            if not val:
+                continue
+            if (val.startswith('"') and '"' in val[1:]):
+                val = val[1 : val.index('"', 1)]
+            elif (val.startswith("'") and "'" in val[1:]):
+                val = val[1 : val.index("'", 1)]
+            else:
+                # 去除行尾注释
+                val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
+
+            if val.startswith("~/"):
+                val = home + val[1:]
+
+            def _repl(match: re.Match[str]) -> str:
+                vname = match.group(1) or match.group(2) or ""
+                return env_acc.get(vname, "")
+
+            val = _VAR_REF_RE.sub(_repl, val)
+            if "\n" not in val and "\x00" not in val:
+                env_acc[key] = val
+                extracted[key] = val
+    return extracted
+
+
+def _harvest_live_claude_env(config: CCDashConfig) -> dict[str, str]:
+    """若同机器当前已有同一 HOME 下正常运行的 claude 进程，提取其内网网关/代理/PATH 作为缺失项兜底。"""
+    harvested: dict[str, str] = {}
+    expected_home = str(config.home_dir)
+    for proc in scan_user_processes():
+        low_cmd = proc.cmdline.lower()
+        if "claude" not in low_cmd or "ccdash" in low_cmd:
+            continue
+        try:
+            raw = Path(f"/proc/{proc.pid}/environ").read_bytes()
+        except OSError:
+            continue
+        proc_env: dict[str, str] = {}
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            kb, vb = item.split(b"=", 1)
+            k = kb.decode("utf-8", errors="ignore")
+            v = vb.decode("utf-8", errors="ignore")
+            if k and "\n" not in v:
+                proc_env[k] = v
+        if not proc_env or proc_env.get("HOME") != expected_home:
+            continue
+        for k, v in proc_env.items():
+            if k == "PATH" or k.startswith(_HARVEST_PREFIXES):
+                harvested[k] = v
+        if any(k.startswith("ANTHROPIC_") for k in harvested):
+            break
+    return harvested
+
+
+def build_agent_launch_env(config: CCDashConfig, real_bin: Optional[str] = None) -> dict[str, str]:
+    """为后台 `claude --resume` 构造完整的用户级运行环境（对齐交互终端的内网配置与 Node/tmux 路径）。"""
+    orig_env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    ctrl = TmuxController(config)
+    base = ctrl.build_client_env(orig_env)
+    base["HOME"] = str(config.home_dir)
+    base.setdefault("TERM", "xterm-256color")
+    base.setdefault("COLORTERM", "truecolor")
+    lang = base.get("LANG", "")
+    if "utf-8" not in lang.lower() and "utf8" not in lang.lower():
+        base["LANG"] = "C.UTF-8"
+
+    # 1. 解析用户 .zshrc / .bashrc 中的 export（补充 systemd 服务未加载的变量，不覆盖显式传入的环境变量）
+    rc_exports = _parse_shell_rc_exports(config, base)
+    for k, v in rc_exports.items():
+        if k in ("PWD", "OLDPWD", "SHLVL", "_", "TMUX", "TMUX_PANE", "PATH"):
+            continue
+        if k not in orig_env:
+            base[k] = v
+
+    # 2. 若同一 HOME 下已有正在运行的 claude 进程，仅补充仍缺失的内网变量兜底
+    live_env = _harvest_live_claude_env(config)
+    live_path = live_env.pop("PATH", "")
+    for k, v in live_env.items():
+        if k not in orig_env and k not in rc_exports:
+            base.setdefault(k, v)
+
+    # 3. 组装完整 PATH：优先保留当前进程 PATH，随后补齐 node/nvm/tmux/.local/bin 与 shell PATH（跳过 ccdash shim 防递归）
+    sdir = os.path.realpath(str(shim_dir(config)))
+    candidate_paths: list[str] = []
+    candidate_paths.extend(orig_env.get("PATH", "").split(os.pathsep))
+
+    if real_bin:
+        candidate_paths.append(os.path.dirname(os.path.abspath(real_bin)))
+        try:
+            real_target = Path(os.path.realpath(real_bin))
+            candidate_paths.append(str(real_target.parent))
+            # 若 claude 是软链到 <node_prefix>/lib/node_modules/@anthropic-ai/claude-code/cli.js，自动补齐 <node_prefix>/bin
+            for parent in real_target.parents:
+                cand_node = parent / "bin" / "node"
+                if cand_node.is_file() and os.access(cand_node, os.X_OK):
+                    candidate_paths.append(str(parent / "bin"))
+                    break
+        except OSError:
+            pass
+
+    home = config.home_dir
+    nvm_vers = home / ".nvm" / "versions" / "node"
+    if nvm_vers.is_dir():
+        for d in sorted(nvm_vers.iterdir(), reverse=True):
+            if (d / "bin").is_dir():
+                candidate_paths.append(str(d / "bin"))
+
+    for d in (
+        home / ".local" / "tmux" / "bin",
+        home / ".local" / "bin",
+        home / ".bun" / "bin",
+        home / ".volta" / "bin",
+        home / ".npm-global" / "bin",
+        home / "miniconda3" / "bin",
+        home / "anaconda3" / "bin",
+    ):
+        if d.is_dir():
+            candidate_paths.append(str(d))
+
+    if rc_exports.get("PATH"):
+        candidate_paths.extend(rc_exports["PATH"].split(os.pathsep))
+    if live_path:
+        candidate_paths.extend(live_path.split(os.pathsep))
+    candidate_paths.extend(["/usr/local/bin", "/usr/bin", "/bin"])
+
+    dedup_paths: list[str] = []
+    for p in candidate_paths:
+        if not p:
+            continue
+        try:
+            if os.path.realpath(p) == sdir:
+                continue
+        except OSError:
+            pass
+        if p not in dedup_paths:
+            dedup_paths.append(p)
+
+    base["PATH"] = os.pathsep.join(dedup_paths)
+    base["CCDASH_SHARED"] = "1"
+    return base
 
 
 def passthrough_reason(config: CCDashConfig, provider: str, args: list[str]) -> Optional[str]:
@@ -96,7 +307,7 @@ def _attach(ctrl: TmuxController, name: str) -> int:
     """在当前终端接入会话；若当前已在别的 tmux 中则嵌套（清掉 TMUX 变量）。"""
     if ctrl.is_inside_same_server():
         return ctrl.run(["switch-client", "-t", f"={name}"]).returncode
-    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    env = ctrl.build_client_env({k: v for k, v in os.environ.items() if k != "TMUX"})
     return subprocess.call(ctrl._base_cmd() + ["attach-session", "-t", f"={name}"], env=env)
 
 
@@ -116,10 +327,24 @@ def _extract_resume_target(args: list[str]) -> Optional[str]:
 
 def find_running_tmux_session_for_sid(config: CCDashConfig, target_sid: str) -> Optional[str]:
     """若指定 Claude session_id 已在专用 tmux 中在线运行，直接返回其 tmux_session 名称，避免启动重复副本。"""
+    if not target_sid:
+        return None
+    ctrl = TmuxController(config)
+
+    # 1. 优先检查 tmux session 上标记的 @ccdash_sid（覆盖刚唤醒尚未写 ~/.claude/sessions/<pid>.json 的窗口期）
+    tagged = ctrl.run(["list-panes", "-a", "-F", "#{session_name}\t#{@ccdash_sid}\t#{pane_dead}"])
+    if tagged.returncode == 0:
+        for line in tagged.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                sname, tsid = parts[0].strip(), parts[1].strip()
+                pdead = parts[2].strip() if len(parts) >= 3 else "0"
+                if sname and tsid and pdead != "1" and (tsid == target_sid or tsid.startswith(target_sid)):
+                    return sname
+
     sessions_dir = config.claude_dir / "sessions"
     if not sessions_dir.is_dir():
         return None
-    ctrl = TmuxController(config)
     panes = ctrl.list_panes()
     if not panes:
         return None
@@ -179,9 +404,12 @@ def start_background_claude_session(
     rows: int = 36,
 ) -> Optional[str]:
     """由 Web 端无感唤醒历史 Claude 会话（后台启动于专用 tmux 中，两端可随时共同操作）。"""
-    real = resolve_real_binary("claude", config) or shutil.which("claude")
+    launch_env = build_agent_launch_env(config)
+    real = resolve_real_binary("claude", config, search_path=launch_env.get("PATH")) or shutil.which("claude")
     if not real:
         return None
+    launch_env = build_agent_launch_env(config, real_bin=real)
+
     ctrl = TmuxController(config)
     _prune_idle_auto_resumed(ctrl, max_keep=3)
 
@@ -190,11 +418,10 @@ def start_background_claude_session(
     name = f"ccr-{proj.lower()}-{time.strftime('%H%M%S')}{random.randint(0, 99):02d}"
 
     env_flags: list[str] = []
-    for k, v in os.environ.items():
+    for k, v in launch_env.items():
         if k in ("TMUX", "TMUX_PANE") or "\n" in v or "=" in k or not k:
             continue
         env_flags += ["-e", f"{k}={v}"]
-    env_flags += ["-e", "CCDASH_SHARED=1"]
 
     safe_cols = max(20, min(int(cols or 120), 500))
     safe_rows = max(5, min(int(rows or 36), 250))
@@ -220,6 +447,11 @@ def start_background_claude_session(
     if proc.returncode != 0:
         return None
     ctrl.configure_server()
+    resume_sid = _extract_resume_target(args)
+    if resume_sid:
+        ctrl.run(["set-option", "-s", "-t", f"={name}", "@ccdash_sid", resume_sid])
+    # 若 claude 启动异常（非 0 退出码），保留屏幕输出供用户在网页终端直接看清报错原因，而非闪退留黑屏
+    ctrl.run(["set-option", "-t", name, "remain-on-exit", "failed"])
     return name
 
 

@@ -33,6 +33,7 @@ import {
   fmtRelativeTime,
   fmtTokens,
   sendSessionMessage,
+  takeoverSessionApi,
 } from '../api'
 import { getSessionDisplayName } from '../App'
 import type {
@@ -279,6 +280,8 @@ export const MessagesPage: React.FC<Props> = ({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [railCollapsed, setRailCollapsed] = useState(false)
   const [viewMode, setViewMode] = useState<'terminal' | 'reader'>('terminal')
+  const [takenOverKeys, setTakenOverKeys] = useState<Record<string, boolean>>({})
+  const [takingOverKey, setTakingOverKey] = useState<string | null>(null)
 
   // 文件夹与对话命名/拖拽管理状态
   const [creatingFolder, setCreatingFolder] = useState(false)
@@ -351,15 +354,51 @@ export const MessagesPage: React.FC<Props> = ({
     activeSessionRef.current = activeSession
   }, [activeSession])
 
-  // 切换会话时：默认直接打开与命令行一致的 1:1 原生终端（仅当进程已在另一独立旧窗口独占时自动无感展示记录视图）
+  const isStandaloneExternal = Boolean(
+    activeSession &&
+      activeSession.is_online &&
+      !activeSession.can_jump &&
+      !takenOverKeys[activeSession.stable_key]
+  )
+
+  useEffect(() => {
+    if (activeSession?.can_jump && takenOverKeys[activeSession.stable_key]) {
+      setTakenOverKeys((prev) => {
+        const next = { ...prev }
+        delete next[activeSession.stable_key]
+        return next
+      })
+    }
+  }, [activeSession?.stable_key, activeSession?.can_jump, takenOverKeys])
+
+  // 切换会话时：默认打开 1:1 原生终端；若进程仍在旧独立终端独占运行，先展示文本记录并保留顶栏两个按钮与一键接管入口
   useEffect(() => {
     if (!activeSession) return
-    if (activeSession.is_online && !activeSession.can_jump) {
+    if (activeSession.is_online && !activeSession.can_jump && !takenOverKeys[activeSession.stable_key]) {
       setViewMode('reader')
     } else {
       setViewMode('terminal')
     }
-  }, [activeSession?.stable_key, activeSession?.is_online, activeSession?.can_jump])
+  }, [activeSession?.stable_key])
+
+  const handleTakeoverToShared = useCallback(
+    async (targetMode: 'terminal' | 'reader' = 'terminal') => {
+      if (!activeSession || takingOverKey) return
+      const sKey = activeSession.stable_key
+      setTakingOverKey(sKey)
+      try {
+        await takeoverSessionApi(activeSession.provider, activeSession.session_id)
+        setTakenOverKeys((prev) => ({ ...prev, [sKey]: true }))
+        setViewMode(targetMode)
+        showToast('已无缝接管为多端共享会话，网页与命令行均可实时同步交互')
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '接管失败')
+      } finally {
+        setTakingOverKey(null)
+      }
+    },
+    [activeSession, takingOverKey, showToast]
+  )
 
   const scopeCounts = useMemo(() => {
     let online = 0
@@ -1647,45 +1686,85 @@ export const MessagesPage: React.FC<Props> = ({
               </span>
 
               <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                {!(activeSession.is_online && !activeSession.can_jump) && (
-                  <div className="inline-flex overflow-hidden rounded-md border border-[#2d3a46] bg-[#0b1015] text-[12px]">
-                    <button
-                      type="button"
-                      data-testid="tab-live-terminal"
-                      onClick={() => setViewMode('terminal')}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
-                        viewMode === 'terminal'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'text-[#8fa1b0] hover:text-white'
-                      }`}
-                    >
-                      <Terminal className="h-3.5 w-3.5" />
-                      <span>对话终端</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="tab-reader"
-                      onClick={() => setViewMode('reader')}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
-                        viewMode === 'reader'
-                          ? 'bg-[#193033] text-[#58e1c3]'
-                          : 'text-[#8fa1b0] hover:text-white'
-                      }`}
-                    >
-                      <MessageSquareText className="h-3.5 w-3.5" />
-                      <span>文本记录</span>
-                    </button>
-                  </div>
-                )}
+                <div className="inline-flex overflow-hidden rounded-md border border-[#2d3a46] bg-[#0b1015] text-[12px]">
+                  <button
+                    type="button"
+                    data-testid="tab-live-terminal"
+                    onClick={() => setViewMode('terminal')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
+                      viewMode === 'terminal'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'text-[#8fa1b0] hover:text-white'
+                    }`}
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    <span>对话终端</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tab-reader"
+                    onClick={() => setViewMode('reader')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium transition ${
+                      viewMode === 'reader'
+                        ? 'bg-[#193033] text-[#58e1c3]'
+                        : 'text-[#8fa1b0] hover:text-white'
+                    }`}
+                  >
+                    <MessageSquareText className="h-3.5 w-3.5" />
+                    <span>文本记录</span>
+                  </button>
+                </div>
               </div>
             </header>
 
             {viewMode === 'terminal' ? (
-              <LiveTerminal
-                key={activeSession.stable_key}
-                session={activeSession}
-                onFallbackToReader={() => setViewMode('reader')}
-              />
+              isStandaloneExternal ? (
+                <div className="flex min-h-0 flex-1 items-center justify-center bg-[#0b0f14] p-6">
+                  <div className="max-w-md rounded-xl border border-slate-800 bg-[#10161f] p-6 text-center shadow-xl">
+                    <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+                      <Terminal className="h-5 w-5" />
+                    </div>
+                    <h2 className="text-[15px] font-semibold text-white">
+                      该对话正在旧独立终端窗口中运行
+                    </h2>
+                    <p className="mt-2 text-[13px] leading-relaxed text-slate-400">
+                      此会话是在安装 CCDash 之前启动的独立进程，尚未接入多端共享通道。点击下方按钮即可结束旧窗口独立进程，并在原目录自动恢复为 1:1 双向同步原生终端（完整保留上下文）。
+                    </p>
+                    <div className="mt-5 flex items-center justify-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={takingOverKey === activeSession.stable_key}
+                        onClick={() => handleTakeoverToShared('terminal')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-[13px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        {takingOverKey === activeSession.stable_key ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Terminal className="h-4 w-4" />
+                        )}
+                        <span>
+                          {takingOverKey === activeSession.stable_key
+                            ? '正在接管会话…'
+                            : '一键接管并打开对话终端'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('reader')}
+                        className="rounded-lg border border-slate-700 px-3.5 py-2 text-[13px] text-slate-300 transition hover:bg-slate-800"
+                      >
+                        仅看文本记录
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <LiveTerminal
+                  key={activeSession.stable_key}
+                  session={activeSession}
+                  onFallbackToReader={() => setViewMode('reader')}
+                />
+              )
             ) : (
               <>
                 {/* 对话阅读流 */}
@@ -1938,15 +2017,33 @@ export const MessagesPage: React.FC<Props> = ({
                     </button>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    data-testid="copy-draft-btn"
-                    disabled={!draft.trim()}
-                    onClick={handleCopyDraft}
-                    className="ccr-primary"
-                  >
-                    <Copy className="h-3.5 w-3.5" /> 复制指令
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {isStandaloneExternal && (
+                      <button
+                        type="button"
+                        disabled={takingOverKey === activeSession.stable_key}
+                        onClick={() => handleTakeoverToShared('terminal')}
+                        className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2.5 py-1.5 text-[12.5px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                        title="结束旧独立终端进程并转为网页与终端双向同步"
+                      >
+                        {takingOverKey === activeSession.stable_key ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Terminal className="h-3.5 w-3.5" />
+                        )}
+                        <span>一键接管交互</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="copy-draft-btn"
+                      disabled={!draft.trim()}
+                      onClick={handleCopyDraft}
+                      className="ccr-primary"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> 复制指令
+                    </button>
+                  </div>
                 )}
               </div>
 

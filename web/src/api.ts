@@ -290,6 +290,30 @@ export async function emptyTrashApi(): Promise<void> {
   if (!res.ok) throw new Error(`清空回收站失败 (${res.status})`)
 }
 
+export async function takeoverSessionApi(
+  provider: string,
+  sessionId: string
+): Promise<{ ok: boolean; tmux_session?: string }> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(provider)}/${encodeURIComponent(sessionId)}/takeover`,
+    {
+      method: 'POST',
+      headers: { 'X-CCDash-Token': cachedWriteToken },
+    }
+  )
+  let body: Record<string, unknown> = {}
+  try {
+    body = await res.json()
+  } catch {
+    body = {}
+  }
+  if (!res.ok) {
+    const detail = typeof body.detail === 'string' ? body.detail : `接管会话失败 (${res.status})`
+    throw new Error(detail)
+  }
+  return body as { ok: boolean; tmux_session?: string }
+}
+
 export function fmtTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '不可用'
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`

@@ -17,6 +17,7 @@ import html
 import json
 import os
 import secrets
+import signal
 import socket
 import threading
 import time
@@ -358,6 +359,56 @@ def create_app(
     def empty_trash_api(request: Request) -> dict[str, Any]:
         _verify_write_security(request, api_write_token, require_token=True)
         return svc.empty_trash()
+
+    @app.post("/api/sessions/{provider}/{session_id}/takeover")
+    def takeover_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        """将安装前在旧独立终端中启动的 Claude 会话无缝接管到 CCDash 共享 tmux（保留全部历史上下文）。"""
+        _verify_write_security(request, api_write_token, require_token=True)
+        if provider != Provider.CLAUDE.value:
+            raise HTTPException(status_code=400, detail="仅支持 Claude 会话")
+
+        with resume_lock:
+            existing = find_running_tmux_session_for_sid(cfg, session_id)
+            if existing:
+                exists, _ = svc.tmux.has_session(existing)
+                if exists:
+                    return {"ok": True, "tmux_session": existing, "already_shared": True}
+
+            svc.refresh(full_history=False)
+            s = svc.get_session(provider, session_id)
+            if s is None:
+                svc.refresh(full_history=True)
+                s = svc.get_session(provider, session_id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="未找到目标会话")
+
+            if s.is_online and s.runtime is not None and not s.can_jump:
+                live_proc = svc.verify_live_process(s.runtime.pid, s.runtime.proc_start)
+                if live_proc is not None:
+                    try:
+                        os.kill(live_proc.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    for _ in range(20):
+                        if svc.verify_live_process(live_proc.pid, live_proc.proc_start) is None:
+                            break
+                        time.sleep(0.1)
+                    if svc.verify_live_process(live_proc.pid, live_proc.proc_start) is not None:
+                        try:
+                            os.kill(live_proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        time.sleep(0.1)
+
+            spawned = start_background_claude_session(
+                cfg,
+                ["--resume", session_id],
+                cwd=s.cwd,
+            )
+            if not spawned:
+                raise HTTPException(status_code=500, detail="接管启动共享终端失败，请确认本机 claude 与 tmux 可执行")
+            svc.refresh(full_history=False)
+            return {"ok": True, "tmux_session": spawned}
 
     @app.get("/api/sessions")
     def list_sessions(

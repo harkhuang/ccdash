@@ -77,7 +77,9 @@ async def bridge_tmux_pty(
     try:
         set_pty_winsize(slave_fd, initial_rows, initial_cols)
 
-        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        env = tmux.build_client_env(
+            {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        )
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         lang = env.get("LANG", "")

@@ -308,3 +308,65 @@ def test_closed_session_auto_resumes_in_web_pty_and_cli_resume_joins_same_termin
             assert len(ctrl.list_panes()) == 1
             ws.send_bytes(b"shared-both-ways\r")
             assert _wait(lambda: "SYNC:shared-both-ways" in _screen(outer, "CLI"))
+
+
+def test_intranet_shell_rc_env_inheritance_and_takeover(env):
+    """验证内网 systemd 场景：自动继承 ~/.zshrc 中的 ANTHROPIC_* / nvm node PATH / 离线 tmux TERMINFO，且支持一键接管旧独立会话。"""
+    cfg, sock, outer, real_bin = env
+    # 模拟用户在 ~/.zshrc 中配置了内网网关与 token，并安装了 nvm node 和离线 tmux
+    (cfg.home_dir / ".zshrc").write_text(
+        'export ANTHROPIC_BASE_URL="http://10.88.0.10:3000/api"\n'
+        "export ANTHROPIC_AUTH_TOKEN='intranet-tok-123'\n"
+        "# export ANTHROPIC_BASE_URL=\"http://commented-out\"\n",
+        encoding="utf-8",
+    )
+    nvm_bin = cfg.home_dir / ".nvm" / "versions" / "node" / "v20.18.0" / "bin"
+    nvm_bin.mkdir(parents=True, exist_ok=True)
+    tinfo_dir = cfg.home_dir / ".local" / "tmux" / "share" / "terminfo"
+    (tinfo_dir / "x").mkdir(parents=True, exist_ok=True)
+    (tinfo_dir / "x" / "xterm-256color").write_bytes(b"dummy")
+    tlib_dir = cfg.home_dir / ".local" / "tmux" / "lib"
+    tlib_dir.mkdir(parents=True, exist_ok=True)
+
+    built_env = launcher.build_agent_launch_env(cfg, real_bin=str(real_bin / "claude"))
+    assert built_env["ANTHROPIC_BASE_URL"] == "http://10.88.0.10:3000/api"
+    assert built_env["ANTHROPIC_AUTH_TOKEN"] == "intranet-tok-123"
+    assert str(nvm_bin) in built_env["PATH"].split(os.pathsep)
+    assert built_env["TERMINFO"] == str(tinfo_dir)
+    assert str(tlib_dir) in built_env["LD_LIBRARY_PATH"].split(":")
+
+    # 移除模拟空 terminfo 文件以便后续真实系统 tmux 命令正常执行
+    (tinfo_dir / "x" / "xterm-256color").unlink()
+
+    # 测试一键接管接口 /takeover
+    sid = "77776666-5555-4444-8333-222211110000"
+    p_jsonl = cfg.claude_dir / "projects" / "-takeover-proj" / f"{sid}.jsonl"
+    p_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    p_jsonl.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "tu-1",
+                "sessionId": sid,
+                "cwd": str(real_bin),
+                "timestamp": int(time.time() * 1000) - 2000,
+                "message": {"role": "user", "content": "旧终端独立对话"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    svc = CCDashService(cfg)
+    app = create_app(cfg, service=svc, write_token="takeover-tok")
+    with TestClient(app) as client:
+        r = client.post(
+            f"/api/sessions/claude/{sid}/takeover",
+            headers={"X-CCDash-Token": "takeover-tok", "Origin": "http://127.0.0.1:18799"},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True
+        assert body["tmux_session"].startswith("ccr-")
+        assert launcher.find_running_tmux_session_for_sid(cfg, sid) == body["tmux_session"]
