@@ -1,44 +1,41 @@
-"""FastAPI + SSE + WebSocket PTY 实时共享终端 Web Dashboard 后端接口。
+"""FastAPI + SSE Web Dashboard 后端接口。
 
 安全与边界：
-- 默认绑定 127.0.0.1；支持配置 `CCDASH_WEB_TOKEN` 开启局域网访问口令鉴权（HttpOnly Cookie）。
-- 所有 Web 终端与本地/SSH 终端统一通过专用 `tmux -L ccdash` 对等共享，强制校验 WebSocket Origin。
-- 与 TUI 共享同一 SQLite 已读水位；页面获焦不自动标已读，仅在显式阅读完成、进入终端或点击标记时推进。
+- 默认仅绑定 127.0.0.1，通过 Windows SSH 端口转发私有访问。
+- 写接口（向原托管会话发送指令）强制执行：高熵写令牌认证 (X-CCDash-Token) + 同源/回环来源校验 + 防重复提交。
+- 不提供不受限制的 Web Shell；禁止 resume、禁止创建副本、禁止启动第二个 Agent。
+- 与 TUI 共享同一 SQLite 已读水位；页面获焦不自动标已读，仅在显式阅读完成或点击标记时推进。
 """
 
 from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import hmac
+import html
 import json
 import os
+import secrets
 import socket
 import threading
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from .. import __version__
 from ..config import CCDashConfig
 from ..core.service import CCDashService
-from ..core.takeover import takeover_external
-from ..tmux_ctrl.launcher import start_managed_session
-from ..tmux_ctrl.server import TmuxError
-from .ws_terminal import (
-    AUTH_COOKIE_NAME,
-    TerminalBridgeManager,
-    compute_auth_digest,
-    is_request_authenticated,
-    verify_websocket_origin,
-)
+from ..models import Provider, Session
+from ..tmux_ctrl.launcher import find_running_tmux_session_for_sid, start_background_claude_session
+from .pty_bridge import bridge_tmux_pty
 
 
 class MarkReadRequest(BaseModel):
@@ -48,44 +45,69 @@ class MarkReadRequest(BaseModel):
     source: str = "web:view"
 
 
-class TakeoverRequest(BaseModel):
-    force: bool = False
-
-
-class GraphCreateRequest(BaseModel):
-    spec: dict[str, Any]
-    activate: bool = True
-
-
-class OrchestrationPlanRequest(BaseModel):
-    goal: str
-    provider: str = "claude"
-    cwd: Optional[str] = None
-    name: Optional[str] = None
-    activate: bool = False
-
-
-class TaskActionRequest(BaseModel):
-    result: str = ""
-    reason: str = ""
-
-
-class BotAskRequest(BaseModel):
+class SendMessageRequest(BaseModel):
     text: str
-    graph_id: Optional[str] = None
-    provider: Optional[str] = None
-    session_id: str = "default"
+    client_request_id: str
 
 
-class AuthLoginRequest(BaseModel):
-    token: str
+class CreateFolderRequest(BaseModel):
+    name: str
+    session_id: Optional[str] = None
 
 
-class CreateTerminalRequest(BaseModel):
-    provider: str = "shell"  # "claude" | "codex" | "shell"
-    cwd: Optional[str] = None
-    args: list[str] = Field(default_factory=list)
+class UpdateFolderRequest(BaseModel):
     name: Optional[str] = None
+    collapsed: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+
+class UpdateSessionMetaRequest(BaseModel):
+    custom_title: Optional[str] = None
+    folder_id: Optional[str] = None
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+AUTH_COOKIE_NAME = "ccdash_auth"
+
+
+def _is_trusted_origin(url_value: str, request_host: str = "") -> bool:
+    try:
+        parsed = urlparse(url_value)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https", "ws", "wss"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    req_host = (request_host or "").strip().lower()
+    if req_host and parsed.netloc.lower() == req_host:
+        return True
+    return False
+
+
+def _verify_write_security(request: Request, expected_token: str, *, require_token: bool = True) -> None:
+    """校验来源与写令牌，阻断跨站请求伪造 (CSRF) 与非授权写入。"""
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(status_code=403, detail="拒绝跨站写请求 (Sec-Fetch-Site: cross-site)")
+
+    req_host = request.headers.get("host") or ""
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not _is_trusted_origin(origin, req_host):
+        raise HTTPException(status_code=403, detail=f"非法请求来源 Origin: {origin}")
+
+    referer = (request.headers.get("referer") or "").strip()
+    if referer and not _is_trusted_origin(referer, req_host):
+        raise HTTPException(status_code=403, detail=f"非法请求来源 Referer: {referer}")
+
+    if require_token:
+        provided = (request.headers.get("x-ccdash-token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            raise HTTPException(status_code=401, detail="写接口身份认证失败：缺少或无效的 X-CCDash-Token")
 
 
 def _build_entry_command(sess_dict: dict[str, Any], ssh_target: str) -> dict[str, Any]:
@@ -95,32 +117,41 @@ def _build_entry_command(sess_dict: dict[str, Any], ssh_target: str) -> dict[str
         tsess = term["tmux_session"]
         pane = term.get("tmux_pane") or ""
         remote_cmd = f"ccdash attach {tsess}"
-        raw_tmux_cmd = f"tmux -L {sock} attach-session -t ={tsess}"
-        ps_cmd = f'ssh -t {ssh_target} "{raw_tmux_cmd}"'
+        ps_cmd = f'ssh -t {ssh_target} "{remote_cmd}"'
         return {
             "can_jump": True,
-            "can_takeover": False,
-            "tmux_session": tsess,
             "powershell_command": ps_cmd,
             "remote_command": remote_cmd,
             "pane": pane,
-            "note": "可直接在本网页内实时交互共享终端，也可在 SSH / PowerShell 运行命令同步进入（多端画面完全同步）",
+            "note": "在任意终端运行该命令即可加入同一个会话（Ctrl-b d 脱离，不会结束会话）",
         }
     prov = sess_dict.get("provider", "claude")
-    can_takeover = bool(sess_dict.get("can_takeover"))
-    note = sess_dict.get("jump_reason") or f"当前会话为只读；新会话请用 ccdash start {prov} 启动以支持直达"
-    remote_cmd = f"ccdash start {prov}"
-    if can_takeover:
-        note = f"{note}；可在本页执行「接管」：终止原外部进程后在托管终端原生 resume"
-        remote_cmd = f"ccdash takeover {prov} {sess_dict.get('session_id', '')}"
     return {
         "can_jump": False,
-        "can_takeover": can_takeover,
-        "powershell_command": f'ssh -t {ssh_target} "ccdash"',
-        "remote_command": remote_cmd,
+        "powershell_command": "",
+        "remote_command": prov,
         "pane": None,
-        "note": note,
+        "note": sess_dict.get("jump_reason") or f"该会话未经 ccdash 共享；新开终端直接运行 {prov} 即可共享",
     }
+
+
+def _load_or_create_write_token(cfg: CCDashConfig) -> str:
+    cfg.ensure_dirs()
+    tok_file = cfg.data_dir / ".web_write_token"
+    try:
+        if tok_file.is_file():
+            val = tok_file.read_text(encoding="utf-8").strip()
+            if len(val) >= 24:
+                return val
+    except OSError:
+        pass
+    val = secrets.token_urlsafe(32)
+    try:
+        tok_file.write_text(val, encoding="utf-8")
+        os.chmod(tok_file, 0o600)
+    except OSError:
+        pass
+    return val
 
 
 def create_app(
@@ -128,58 +159,99 @@ def create_app(
     *,
     service: Optional[CCDashService] = None,
     static_dir: Optional[Path] = None,
+    write_token: Optional[str] = None,
+    web_password: Optional[str] = None,
 ) -> FastAPI:
     cfg = config or CCDashConfig.from_env()
     svc = service or CCDashService(cfg)
-    bridge_mgr = TerminalBridgeManager(svc, config=cfg)
     ssh_target = os.environ.get("CCDASH_SSH_TARGET", f"{getpass.getuser()}@{socket.gethostname()}")
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        orch = getattr(svc, "orchestrator", None)
-        stop_event = threading.Event()
-        worker: Optional[threading.Thread] = None
-        if orch is not None:
-            interval_s = max(0.2, getattr(cfg, "orchestration_interval_ms", 1000) / 1000.0)
-
-            def _orch_loop() -> None:
-                while not stop_event.wait(interval_s):
-                    try:
-                        orch.tick()
-                    except Exception:
-                        pass
-
-            worker = threading.Thread(target=_orch_loop, name="ccdash-orchestrator", daemon=True)
-            worker.start()
-        try:
-            yield
-        finally:
-            stop_event.set()
-            if worker is not None:
-                worker.join(timeout=2.0)
-
-    app = FastAPI(title="CCDash API", version=__version__, lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["http://127.0.0.1:18799", "http://localhost:18799", "http://127.0.0.1:5173", "http://localhost:5173"],
-        allow_methods=["GET", "POST", "DELETE"],
-        allow_headers=["*"],
+    api_write_token = write_token or os.environ.get("CCDASH_WEB_WRITE_TOKEN") or _load_or_create_write_token(cfg)
+    effective_password = (cfg.web_password if web_password is None else web_password).strip()
+    auth_cookie_sig = (
+        hmac.new(
+            api_write_token.encode("utf-8"),
+            f"ccdash-auth:{effective_password}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if effective_password
+        else ""
     )
 
+    def _is_authenticated_cookies(cookies: dict[str, str]) -> bool:
+        if not effective_password:
+            return True
+        provided = (cookies.get(AUTH_COOKIE_NAME) or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, auth_cookie_sig)
+
+    app = FastAPI(title="CCDash API", version=__version__)
+    app.state.write_token = api_write_token
+    app.state.password_required = bool(effective_password)
+    resume_lock = threading.Lock()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:18799",
+            "http://localhost:18799",
+            "http://127.0.0.1:18891",
+            "http://localhost:18891",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        ],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-CCDash-Token"],
+    )
+
+    _PUBLIC_API_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
     @app.middleware("http")
-    async def auth_gate_middleware(request: Request, call_next):
-        path = request.url.path
-        if cfg.web_token and path.startswith("/api/") and not path.startswith(("/api/health", "/api/auth/")):
-            q_tok = request.query_params.get("token", "")
-            if not is_request_authenticated(cfg, request.cookies, request.headers, query_token=q_tok):
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "需要访问口令鉴权 (CCDASH_WEB_TOKEN)", "auth_required": True},
-                )
+    async def password_auth_middleware(request: Request, call_next):
+        if effective_password and request.url.path.startswith("/api/"):
+            if request.url.path not in _PUBLIC_API_PATHS and request.method != "OPTIONS":
+                if not _is_authenticated_cookies(request.cookies):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "需要输入访问密码登录", "code": "auth_required"},
+                    )
         return await call_next(request)
 
-    def _enrich_session(s_dict: dict[str, Any]) -> dict[str, Any]:
+    @app.get("/api/auth/status")
+    def auth_status(request: Request) -> dict[str, Any]:
+        authed = _is_authenticated_cookies(request.cookies)
+        return {
+            "password_required": bool(effective_password),
+            "authenticated": authed,
+            "write_token": api_write_token if authed else None,
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(req: LoginRequest) -> JSONResponse:
+        if not effective_password:
+            return JSONResponse({"ok": True, "password_required": False, "write_token": api_write_token})
+        if not hmac.compare_digest((req.password or "").strip(), effective_password):
+            return JSONResponse(status_code=401, content={"ok": False, "detail": "访问密码错误"})
+        resp = JSONResponse({"ok": True, "password_required": True, "write_token": api_write_token})
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=auth_cookie_sig,
+            httponly=True,
+            samesite="lax",
+            max_age=30 * 24 * 3600,
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def auth_logout() -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+        return resp
+
+    def _enrich_session(sess_obj: Optional[Session], s_dict: dict[str, Any], *, live_verify: bool = False) -> dict[str, Any]:
         s_dict["entry"] = _build_entry_command(s_dict, ssh_target)
+        if sess_obj is not None:
+            s_dict["send_capability"] = svc.sender.inspect_send_capability(
+                sess_obj, live_verify=live_verify
+            ).to_dict()
         return s_dict
 
     @app.get("/api/health")
@@ -189,216 +261,8 @@ def create_app(
             "version": __version__,
             "host": socket.gethostname(),
             "tmux_socket": cfg.tmux_socket,
-            "auth_required": bool(cfg.web_token),
             "timestamp_ms": int(time.time() * 1000),
         }
-
-    @app.get("/api/auth/status")
-    def auth_status(request: Request) -> dict[str, Any]:
-        authed = is_request_authenticated(
-            cfg,
-            request.cookies,
-            request.headers,
-            query_token=request.query_params.get("token", ""),
-        )
-        return {
-            "auth_required": bool(cfg.web_token),
-            "authenticated": authed,
-            "host": socket.gethostname(),
-        }
-
-    @app.post("/api/auth/login")
-    def auth_login(req: AuthLoginRequest, response: Response) -> dict[str, Any]:
-        expected = (cfg.web_token or "").strip()
-        if not expected:
-            return {"ok": True, "auth_required": False}
-        submitted = (req.token or "").strip()
-        if not submitted or not hmac.compare_digest(submitted, expected):
-            raise HTTPException(status_code=401, detail="访问口令不正确")
-        response.set_cookie(
-            key=AUTH_COOKIE_NAME,
-            value=compute_auth_digest(expected),
-            httponly=True,
-            samesite="lax",
-            max_age=30 * 86400,
-            path="/",
-        )
-        return {"ok": True, "auth_required": True}
-
-    @app.post("/api/auth/logout")
-    def auth_logout(response: Response) -> dict[str, Any]:
-        response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
-        return {"ok": True}
-
-    def _build_terminals_list() -> list[dict[str, Any]]:
-        sessions = svc.refresh(full_history=False)
-        by_tmux_sess: dict[str, dict[str, Any]] = {}
-        for s in sessions:
-            tsess = s.terminal.tmux_session
-            if s.is_online and s.can_jump and tsess:
-                by_tmux_sess[tsess] = _enrich_session(s.to_dict())
-
-        panes = svc.tmux.list_panes()
-        clients_map = svc.tmux.list_clients()
-        web_map = getattr(svc.tmux, "load_web_clients", lambda: {})()
-        peers_by_sess: dict[str, list[dict[str, Any]]] = {}
-        for c in clients_map.values():
-            wmeta = web_map.get(c.client_tty)
-            peers_by_sess.setdefault(c.client_session, []).append(
-                {
-                    "client_tty": c.client_tty,
-                    "source": "web" if wmeta is not None else "cli",
-                    "width": c.width,
-                    "height": c.height,
-                    "pid": c.pid,
-                    "readonly": bool(wmeta.get("readonly", False)) if wmeta else False,
-                }
-            )
-
-        seen_sessions: set[str] = set()
-        out: list[dict[str, Any]] = []
-        for p in panes:
-            if p.session_name == cfg.desk_session_name or p.session_name in seen_sessions:
-                continue
-            seen_sessions.add(p.session_name)
-            linked = by_tmux_sess.get(p.session_name)
-            peers = peers_by_sess.get(p.session_name, [])
-            web_cnt = sum(1 for x in peers if x["source"] == "web")
-            prov = (
-                linked["provider"]
-                if linked
-                else ("claude" if p.session_name.startswith("cc-") else ("codex" if p.session_name.startswith("cx-") else "shell"))
-            )
-            cwd = (linked.get("cwd") if linked else None) or p.pane_current_path or str(cfg.home_dir)
-            out.append(
-                {
-                    "tmux_socket": cfg.tmux_socket,
-                    "tmux_session": p.session_name,
-                    "tmux_window": p.window_index,
-                    "tmux_pane": p.pane_id,
-                    "pane_tty": p.pane_tty,
-                    "pane_pid": p.pane_pid,
-                    "current_command": p.pane_current_command,
-                    "cwd": cwd,
-                    "provider": prov,
-                    "session_id": linked["session_id"] if linked else p.session_name,
-                    "stable_key": linked["stable_key"] if linked else f"{prov}:{p.session_name}",
-                    "project_name": linked["project_name"] if linked else (os.path.basename(cwd.rstrip("/")) or "root"),
-                    "title": linked["title"] if linked else p.session_name,
-                    "status": linked["status"] if linked else "idle",
-                    "status_reason": linked["status_reason"] if linked else "",
-                    "attached_clients": len(peers),
-                    "cli_clients": len(peers) - web_cnt,
-                    "web_clients": web_cnt,
-                    "peers": peers,
-                    "local_attach_command": f"ccdash attach {p.session_name}",
-                    "ssh_attach_command": f'ssh -t {ssh_target} "tmux -L {cfg.tmux_socket} attach-session -t ={p.session_name}"',
-                }
-            )
-        return out
-
-    @app.get("/api/terminals")
-    def list_terminals() -> dict[str, Any]:
-        items = _build_terminals_list()
-        return {
-            "count": len(items),
-            "tmux_socket": cfg.tmux_socket,
-            "default_cwd": str(Path.cwd()),
-            "home_dir": str(cfg.home_dir),
-            "terminals": items,
-        }
-
-    @app.post("/api/terminals")
-    def create_terminal(req: CreateTerminalRequest) -> dict[str, Any]:
-        prov = (req.provider or "shell").strip().lower()
-        if prov not in ("claude", "codex", "shell"):
-            raise HTTPException(status_code=400, detail="不支持的终端类型（仅支持 claude、codex 或 shell）")
-        raw_cwd = (req.cwd or "").strip()
-        target_cwd = os.path.abspath(os.path.expanduser(raw_cwd)) if raw_cwd else str(cfg.home_dir)
-        if not os.path.isdir(target_cwd):
-            raise HTTPException(status_code=400, detail=f"工作目录不存在: {target_cwd}")
-        sess_override = None
-        if req.name and req.name.strip():
-            import re as _re
-            cleaned = _re.sub(r"[^a-zA-Z0-9_-]+", "-", req.name.strip()).strip("-")[:28]
-            if cleaned:
-                prefix = {"claude": "cc", "codex": "cx", "shell": "sh"}[prov]
-                sess_override = cleaned if cleaned.startswith(f"{prefix}-") else f"{prefix}-{cleaned}"
-        try:
-            tmux_sess, tmux_pane = start_managed_session(
-                cfg,
-                prov,
-                list(req.args or []),
-                cwd=target_cwd,
-                detach=True,
-                session_name_override=sess_override,
-            )
-        except (TmuxError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        items = _build_terminals_list()
-        created = next((t for t in items if t["tmux_session"] == tmux_sess), None)
-        return {
-            "ok": True,
-            "tmux_socket": cfg.tmux_socket,
-            "tmux_session": tmux_sess,
-            "tmux_pane": tmux_pane,
-            "provider": prov,
-            "cwd": target_cwd,
-            "local_attach_command": f"ccdash attach {tmux_sess}",
-            "ssh_attach_command": f'ssh -t {ssh_target} "tmux -L {cfg.tmux_socket} attach-session -t ={tmux_sess}"',
-            "terminal": created,
-        }
-
-    @app.delete("/api/terminals/{tmux_session}")
-    def close_terminal(tmux_session: str) -> dict[str, Any]:
-        if not hasattr(svc.tmux, "kill_managed_session"):
-            raise HTTPException(status_code=501, detail="当前 tmux 控制器不支持关闭会话")
-        ok, msg = svc.tmux.kill_managed_session(tmux_session)
-        if not ok:
-            raise HTTPException(status_code=400, detail=msg)
-        return {"ok": True, "tmux_session": tmux_session, "message": msg}
-
-    @app.websocket("/api/terminals/{tmux_session}/ws")
-    async def terminal_websocket(
-        websocket: WebSocket,
-        tmux_session: str,
-        cols: int = Query(default=120),
-        rows: int = Query(default=36),
-        readonly: bool = Query(default=False),
-        spectator_size: bool = Query(default=False),
-        mark_read: bool = Query(default=False),
-        token: str = Query(default=""),
-    ) -> None:
-        if not verify_websocket_origin(websocket):
-            await websocket.close(code=1008)
-            return
-        if not is_request_authenticated(cfg, websocket.cookies, websocket.headers, query_token=token):
-            await websocket.close(code=4401)
-            return
-        if mark_read and not readonly:
-            try:
-                sessions = await asyncio.to_thread(svc.refresh, full_history=False)
-                hit = next((s for s in sessions if s.terminal.tmux_session == tmux_session), None)
-                if hit and hit.latest_completed_msg_id and hit.latest_completed_msg_ts_ms > 0:
-                    await asyncio.to_thread(
-                        svc.read_state_mgr.mark_read_up_to,
-                        hit.provider,
-                        hit.session_id,
-                        message_id=hit.latest_completed_msg_id,
-                        timestamp_ms=hit.latest_completed_msg_ts_ms,
-                        ordinal=hit.latest_completed_msg_ordinal,
-                        source="web:terminal_enter",
-                    )
-            except Exception:
-                pass
-        await bridge_mgr.handle_websocket(
-            websocket,
-            tmux_session,
-            cols=cols,
-            rows=rows,
-            readonly=readonly,
-            spectator_size=spectator_size,
-        )
 
     @app.get("/api/bootstrap")
     def bootstrap(full_history: bool = True) -> dict[str, Any]:
@@ -413,12 +277,87 @@ def create_app(
             "daily_7d": analytics["daily_7d"],
             "by_model": analytics["by_model"],
             "accounting_notes": analytics["accounting_notes"],
+            "folders": svc.db.list_folders(),
             "projects": [p.to_dict() for p in svc._last_projects],
-            "sessions": [_enrich_session(s.to_dict()) for s in sessions],
+            "sessions": [_enrich_session(s, s.to_dict(), live_verify=False) for s in sessions],
             "home_session_keys": [s.stable_key for s in primary],
             "folded_online_keys": [s.stable_key for s in folded],
             "refreshed_at_ms": svc._last_refresh_ms,
         }
+
+    @app.get("/api/folders")
+    def get_folders() -> dict[str, Any]:
+        return {"folders": svc.db.list_folders()}
+
+    @app.post("/api/folders")
+    def create_folder(req: CreateFolderRequest, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        folder = svc.db.create_folder(req.name)
+        if req.session_id:
+            svc.db.upsert_session_preference(
+                Provider.CLAUDE.value,
+                req.session_id,
+                folder_id=folder["folder_id"],
+            )
+        return {"ok": True, "folder": folder, "folders": svc.db.list_folders()}
+
+    @app.patch("/api/folders/{folder_id}")
+    def patch_folder(folder_id: str, req: UpdateFolderRequest, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        updated = svc.db.update_folder(
+            folder_id,
+            name=req.name,
+            collapsed=req.collapsed,
+            sort_order=req.sort_order,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="未找到目标文件夹")
+        return {"ok": True, "folder": updated, "folders": svc.db.list_folders()}
+
+    @app.delete("/api/folders/{folder_id}")
+    def remove_folder(folder_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        svc.db.delete_folder(folder_id)
+        return {"ok": True, "folders": svc.db.list_folders()}
+
+    @app.patch("/api/sessions/{provider}/{session_id}/meta")
+    def patch_session_meta(
+        provider: str,
+        session_id: str,
+        req: UpdateSessionMetaRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        fields_set = getattr(req, "model_fields_set", set())
+        kw: dict[str, Any] = {}
+        if "custom_title" in fields_set:
+            kw["custom_title"] = req.custom_title or ""
+        if "folder_id" in fields_set:
+            kw["folder_id"] = req.folder_id
+        pref = svc.db.upsert_session_preference(provider, session_id, **kw)
+        return {"ok": True, "preference": pref}
+
+    @app.post("/api/sessions/{provider}/{session_id}/trash")
+    def trash_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        pref = svc.trash_session(provider, session_id)
+        return {"ok": True, "preference": pref}
+
+    @app.post("/api/sessions/{provider}/{session_id}/restore")
+    def restore_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        pref = svc.restore_session(provider, session_id)
+        return {"ok": True, "preference": pref}
+
+    @app.delete("/api/sessions/{provider}/{session_id}")
+    def delete_session_api(provider: str, session_id: str, request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        return svc.delete_session_permanently(provider, session_id)
+
+    @app.post("/api/trash/empty")
+    def empty_trash_api(request: Request) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=True)
+        return svc.empty_trash()
 
     @app.get("/api/sessions")
     def list_sessions(
@@ -426,6 +365,7 @@ def create_app(
         project_key: Optional[str] = Query(default=None),
         online_only: bool = False,
         unread_only: bool = False,
+        replyable_only: bool = False,
         q: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         sessions = svc.refresh(full_history=True)
@@ -444,7 +384,10 @@ def create_app(
                 hay = f"{s.project_name} {s.cwd} {s.session_id} {s.title} {s.latest_summary} {s.git_branch or ''}".lower()
                 if ql not in hay:
                     continue
-            out.append(_enrich_session(s.to_dict()))
+            enriched = _enrich_session(s, s.to_dict(), live_verify=False)
+            if replyable_only and not (enriched.get("send_capability") or {}).get("can_send"):
+                continue
+            out.append(enriched)
         return {"count": len(out), "sessions": out}
 
     @app.get("/api/sessions/{provider}/{session_id}")
@@ -453,7 +396,46 @@ def create_app(
         s = svc.get_session(provider, session_id)
         if not s:
             raise HTTPException(status_code=404, detail="未找到目标会话")
-        return _enrich_session(s.to_dict())
+        return _enrich_session(s, s.to_dict(), live_verify=True)
+
+    @app.get("/api/sessions/{provider}/{session_id}/send-check")
+    def check_session_send(provider: str, session_id: str) -> dict[str, Any]:
+        svc.refresh(full_history=False)
+        s = svc.get_session(provider, session_id)
+        if not s:
+            svc.refresh(full_history=True)
+            s = svc.get_session(provider, session_id)
+        cap = svc.sender.inspect_send_capability(s, live_verify=True)
+        return {
+            "provider": provider,
+            "session_id": session_id,
+            "send_capability": cap.to_dict(),
+        }
+
+    @app.get("/api/sessions/{provider}/{session_id}/dispatches")
+    def get_session_dispatches(provider: str, session_id: str) -> dict[str, Any]:
+        msgs, meta = svc.get_messages(provider, session_id, limit=200)
+        dispatches = svc.sender.reconcile_dispatches(
+            provider, session_id, msgs, str(meta.get("status") or "")
+        )
+        return {"provider": provider, "session_id": session_id, "dispatches": dispatches}
+
+    @app.post("/api/sessions/{provider}/{session_id}/send")
+    def send_session_message(
+        provider: str,
+        session_id: str,
+        req: SendMessageRequest,
+        request: Request,
+    ):
+        """经身份认证、来源校验、防重复提交和五重安全检查后，向原始托管会话投递指令。"""
+        _verify_write_security(request, api_write_token, require_token=True)
+        body, status_code = svc.sender.send_message(
+            provider=provider,
+            session_id=session_id,
+            text=req.text,
+            client_request_id=req.client_request_id,
+        )
+        return JSONResponse(content=body, status_code=status_code)
 
     @app.get("/api/sessions/{provider}/{session_id}/messages")
     def get_session_messages(
@@ -469,16 +451,28 @@ def create_app(
             svc.refresh(full_history=True)
             s = svc.get_session(provider, session_id)
         msgs, meta = svc.get_messages(provider, session_id, limit=limit, before_ordinal=before_ordinal)
+        dispatches = svc.sender.reconcile_dispatches(
+            provider, session_id, msgs, str(meta.get("status") or "")
+        )
+        send_cap = svc.sender.inspect_send_capability(s, live_verify=True).to_dict() if s else None
         return {
             "provider": provider,
             "session_id": session_id,
-            "session": _enrich_session(s.to_dict()) if s else None,
+            "session": _enrich_session(s, s.to_dict(), live_verify=False) if s else None,
             "messages": [m.to_dict() for m in msgs],
             "meta": meta,
+            "dispatches": dispatches,
+            "send_capability": send_cap,
         }
 
     @app.post("/api/sessions/{provider}/{session_id}/read")
-    def mark_session_read(provider: str, session_id: str, req: MarkReadRequest) -> dict[str, Any]:
+    def mark_session_read(
+        provider: str,
+        session_id: str,
+        req: MarkReadRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _verify_write_security(request, api_write_token, require_token=False)
         msg_id = req.message_id
         ts_ms = req.timestamp_ms
         ordinal = req.ordinal
@@ -501,201 +495,153 @@ def create_app(
         )
         return {"ok": True, "read_state": rs.to_dict() if rs else None}
 
-    @app.post("/api/sessions/{provider}/{session_id}/takeover")
-    def takeover_session(provider: str, session_id: str, req: TakeoverRequest) -> dict[str, Any]:
-        res = takeover_external(svc, provider, session_id, force=req.force)
-        return res.to_dict()
+    @app.websocket("/api/sessions/{provider}/{session_id}/pty")
+    async def session_pty_ws(
+        websocket: WebSocket,
+        provider: str,
+        session_id: str,
+        cols: int = Query(default=120),
+        rows: int = Query(default=36),
+        token: str = Query(default=""),
+    ) -> None:
+        """原生 Claude 终端双向同步 WebSocket：直接 attach 到同一共享 tmux 会话。"""
+        req_host = websocket.headers.get("host") or ""
+        origin = (websocket.headers.get("origin") or "").strip()
+        if origin and not _is_trusted_origin(origin, req_host):
+            await websocket.close(code=4403)
+            return
 
-    def _orch():
-        orch = getattr(svc, "orchestrator", None)
-        if orch is None:
-            raise HTTPException(status_code=503, detail="当前服务未启用任务编排器")
-        return orch
+        if not _is_authenticated_cookies(websocket.cookies):
+            await websocket.close(code=4401)
+            return
 
-    @app.get("/api/orchestration/graphs")
-    def orchestration_list_graphs() -> dict[str, Any]:
-        return {"graphs": _orch().list_graphs()}
+        provided_tok = (token or websocket.headers.get("x-ccdash-token") or "").strip()
+        if not provided_tok or not hmac.compare_digest(provided_tok, api_write_token):
+            await websocket.close(code=4401)
+            return
 
-    @app.post("/api/orchestration/graphs")
-    def orchestration_create_graph(req: GraphCreateRequest) -> dict[str, Any]:
-        try:
-            graph = _orch().create_graph(req.spec, activate=req.activate)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "graph": graph}
+        if provider != Provider.CLAUDE.value:
+            await websocket.close(code=4400)
+            return
 
-    @app.post("/api/orchestration/plan")
-    def orchestration_plan_goal(req: OrchestrationPlanRequest) -> dict[str, Any]:
-        try:
-            graph = _orch().plan_goal(
-                req.goal,
-                provider=req.provider,
-                cwd=req.cwd,
-                name=req.name,
-                activate=req.activate,
+        def _locate_or_resume_tmux_session() -> tuple[Optional[str], str]:
+            with resume_lock:
+                # 1. 优先检查是否已在共享 tmux 中运行
+                direct = find_running_tmux_session_for_sid(cfg, session_id)
+                if direct:
+                    exists, _ = svc.tmux.has_session(direct)
+                    if exists:
+                        return direct, ""
+
+                svc.refresh(full_history=False)
+                s = svc.get_session(provider, session_id)
+                if s is None:
+                    svc.refresh(full_history=True)
+                    s = svc.get_session(provider, session_id)
+                if s is None:
+                    return None, "未找到该会话"
+
+                if s.latest_completed_msg_id or s.latest_completed_msg_ts_ms > 0:
+                    svc.read_state_mgr.mark_read_up_to(
+                        provider,
+                        session_id,
+                        message_id=s.latest_completed_msg_id,
+                        timestamp_ms=s.latest_completed_msg_ts_ms,
+                        ordinal=s.latest_completed_msg_ordinal,
+                        source="web:pty",
+                    )
+
+                # 2. 已在线且在共享 tmux 中 -> 直接接入同一终端
+                if s.is_online and s.runtime is not None:
+                    live_proc = svc.verify_live_process(s.runtime.pid, s.runtime.proc_start)
+                    if live_proc is not None:
+                        if s.can_jump and s.terminal.tmux_session:
+                            exists, _ = svc.tmux.has_session(s.terminal.tmux_session)
+                            if exists:
+                                return s.terminal.tmux_session, ""
+                        return None, "该会话正在其他独立终端窗口运行中"
+
+                # 3. 历史已关闭会话 -> 自动在原工程目录无感恢复原生 `claude --resume <sid>`，打开即是原生对话框
+                if not s.is_unlinked and s.can_read:
+                    spawned = start_background_claude_session(
+                        cfg,
+                        ["--resume", session_id],
+                        cwd=s.cwd,
+                        cols=cols,
+                        rows=rows,
+                    )
+                    if spawned:
+                        return spawned, ""
+
+                return None, "当前无法打开该会话终端"
+
+        tmux_sess, err_reason = await asyncio.to_thread(_locate_or_resume_tmux_session)
+        await websocket.accept()
+        if not tmux_sess:
+            await websocket.send_text(
+                json.dumps({"type": "error", "message": err_reason}, ensure_ascii=False)
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-        return {"ok": True, "graph": graph}
+            await websocket.close(code=4404)
+            return
 
-    @app.get("/api/orchestration/graphs/{graph_id}")
-    def orchestration_get_graph(graph_id: str) -> dict[str, Any]:
-        g = _orch().get_graph(graph_id)
-        if g is None:
-            raise HTTPException(status_code=404, detail="未找到任务图")
-        return g
-
-    def _graph_action(graph_id: str, action: str) -> dict[str, Any]:
-        orch = _orch()
-        try:
-            if action == "activate":
-                g = orch.activate_graph(graph_id)
-            elif action == "pause":
-                g = orch.pause_graph(graph_id)
-            elif action == "resume":
-                g = orch.resume_graph(graph_id)
-            elif action == "cancel":
-                g = orch.cancel_graph(graph_id)
-            else:
-                raise ValueError(f"未知动作: {action}")
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "graph": g}
-
-    @app.post("/api/orchestration/graphs/{graph_id}/activate")
-    def orchestration_activate(graph_id: str) -> dict[str, Any]:
-        return _graph_action(graph_id, "activate")
-
-    @app.post("/api/orchestration/graphs/{graph_id}/pause")
-    def orchestration_pause(graph_id: str) -> dict[str, Any]:
-        return _graph_action(graph_id, "pause")
-
-    @app.post("/api/orchestration/graphs/{graph_id}/resume")
-    def orchestration_resume(graph_id: str) -> dict[str, Any]:
-        return _graph_action(graph_id, "resume")
-
-    @app.post("/api/orchestration/graphs/{graph_id}/cancel")
-    def orchestration_cancel(graph_id: str) -> dict[str, Any]:
-        return _graph_action(graph_id, "cancel")
-
-    @app.post("/api/orchestration/graphs/{graph_id}/tasks/{task_key}/approve")
-    def orchestration_task_approve(graph_id: str, task_key: str) -> dict[str, Any]:
-        try:
-            task = _orch().approve_task(graph_id, task_key)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "task": task}
-
-    @app.post("/api/orchestration/graphs/{graph_id}/tasks/{task_key}/reject")
-    def orchestration_task_reject(graph_id: str, task_key: str, req: Optional[TaskActionRequest] = None) -> dict[str, Any]:
-        try:
-            task = _orch().reject_task(graph_id, task_key, reason=(req.reason if req else ""))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "task": task}
-
-    @app.post("/api/orchestration/graphs/{graph_id}/tasks/{task_key}/retry")
-    def orchestration_task_retry(graph_id: str, task_key: str) -> dict[str, Any]:
-        try:
-            task = _orch().retry_task(graph_id, task_key)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "task": task}
-
-    @app.post("/api/orchestration/graphs/{graph_id}/tasks/{task_key}/complete")
-    def orchestration_task_complete(graph_id: str, task_key: str, req: Optional[TaskActionRequest] = None) -> dict[str, Any]:
-        try:
-            task = _orch().complete_task(graph_id, task_key, result=(req.result if req else ""))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "task": task}
-
-    @app.post("/api/orchestration/graphs/{graph_id}/tasks/{task_key}/fail")
-    def orchestration_task_fail(graph_id: str, task_key: str, req: Optional[TaskActionRequest] = None) -> dict[str, Any]:
-        try:
-            task = _orch().fail_task(graph_id, task_key, reason=(req.reason if req else ""))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "task": task}
-
-    @app.post("/api/orchestration/tick")
-    def orchestration_tick() -> dict[str, Any]:
-        return {"ok": True, "summary": _orch().tick()}
-
-    def _bot():
-        bot = getattr(svc, "control_bot", None)
-        if bot is None:
-            raise HTTPException(status_code=503, detail="当前服务未启用总控 Bot")
-        return bot
-
-    @app.get("/api/bot/messages")
-    def bot_messages(limit: int = Query(default=50, ge=1, le=200), session_id: str = "default") -> dict[str, Any]:
-        return {"messages": _bot().history(limit=limit, session_id=session_id)}
-
-    @app.post("/api/bot/messages")
-    def bot_ask(req: BotAskRequest) -> dict[str, Any]:
-        try:
-            msg = _bot().ask(
-                req.text,
-                graph_id=req.graph_id,
-                provider=req.provider,
-                session_id=req.session_id,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc))
-        return {"ok": True, "message": msg}
-
-    @app.post("/api/bot/messages/{message_id}/confirm")
-    def bot_confirm(message_id: int) -> dict[str, Any]:
-        try:
-            msg = _bot().confirm(message_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "message": msg}
-
-    @app.post("/api/bot/messages/{message_id}/cancel")
-    def bot_cancel(message_id: int) -> dict[str, Any]:
-        try:
-            msg = _bot().cancel(message_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "message": msg}
+        await bridge_tmux_pty(
+            websocket,
+            svc.tmux,
+            tmux_sess,
+            initial_cols=cols,
+            initial_rows=rows,
+        )
 
     @app.get("/api/analytics")
     def get_analytics(
         project_key: Optional[str] = Query(default=None),
         provider: Optional[str] = Query(default=None),
+        folder_id: Optional[str] = Query(default=None),
     ) -> dict[str, Any]:
         if not svc._last_sessions:
             svc.refresh(full_history=True)
-        return svc.get_analytics(project_key=project_key, provider=provider)
-
-    @app.get("/api/doctor")
-    def get_doctor() -> dict[str, Any]:
-        return svc.doctor()
+        return svc.get_analytics(project_key=project_key, provider=provider, folder_id=folder_id)
 
     @app.get("/api/stream")
     async def sse_stream(
         provider: Optional[str] = Query(default=None),
         session_id: Optional[str] = Query(default=None),
     ) -> StreamingResponse:
-        """500ms 级增量 SSE 流：可订阅全局看板更新，也可订阅指定会话实时消息。"""
+        """500ms 级增量 SSE 流：可订阅全局看板更新，也可订阅指定会话实时消息与发送回执。"""
 
         async def event_gen():
             last_msg_sig = ""
+            last_snap_sig = ""
             tick = 0
             while True:
                 try:
                     if provider and session_id:
-                        msgs, meta = await asyncio.to_thread(
-                            svc.get_messages, provider, session_id, limit=200
+                        def _poll_session():
+                            msgs, meta = svc.get_messages(provider, session_id, limit=200)
+                            dispatches = svc.sender.reconcile_dispatches(
+                                provider, session_id, msgs, str(meta.get("status") or "")
+                            )
+                            s_obj = svc.get_session(provider, session_id)
+                            cap_dict = (
+                                svc.sender.inspect_send_capability(s_obj, live_verify=(tick % 2 == 0)).to_dict()
+                                if s_obj is not None
+                                else None
+                            )
+                            return msgs, meta, dispatches, cap_dict
+
+                        msgs, meta, dispatches, cap_dict = await asyncio.to_thread(_poll_session)
+                        last_m = msgs[-1] if msgs else None
+                        dsp_sig = ",".join(
+                            f"{d['dispatch_id']}:{d['status']}:{d['updated_at_ms']}" for d in dispatches[:4]
                         )
-                        sig = f"{len(msgs)}:{msgs[-1].message_id if msgs else ''}:{meta.get('status')}:{meta.get('read_state')}"
-                        if sig != last_msg_sig or tick % 10 == 0:
+                        cap_sig = f"{cap_dict.get('can_send')}:{cap_dict.get('code')}" if cap_dict else "none"
+                        sig = (
+                            f"{len(msgs)}:{last_m.message_id if last_m else ''}:"
+                            f"{len(last_m.text) if last_m else 0}:{last_m.is_complete if last_m else ''}:"
+                            f"{meta.get('status')}:{meta.get('status_reason')}:{meta.get('read_state')}:"
+                            f"{dsp_sig}:{cap_sig}"
+                        )
+                        if sig != last_msg_sig:
                             last_msg_sig = sig
                             payload = {
                                 "type": "messages",
@@ -703,24 +649,46 @@ def create_app(
                                 "session_id": session_id,
                                 "messages": [m.to_dict() for m in msgs],
                                 "meta": meta,
+                                "dispatches": dispatches,
+                                "send_capability": cap_dict,
                                 "ts": int(time.time() * 1000),
                             }
                             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        elif tick % 20 == 0:
+                            yield ": ping\n\n"
                     else:
-                        if tick % 3 == 0:
-                            sessions = await asyncio.to_thread(svc.refresh, full_history=True)
-                            analytics = await asyncio.to_thread(svc.get_analytics)
-                            primary, folded = svc.partition_home_sessions(sessions, include_folded=False)
-                            payload = {
-                                "type": "snapshot",
-                                "overview": analytics["overview"],
-                                "projects": [p.to_dict() for p in svc._last_projects],
-                                "sessions": [_enrich_session(s.to_dict()) for s in sessions],
-                                "home_session_keys": [s.stable_key for s in primary],
-                                "folded_online_keys": [s.stable_key for s in folded],
-                                "ts": int(time.time() * 1000),
-                            }
-                            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        if tick % 4 == 0:
+                            def _poll_global():
+                                sessions = svc.refresh(full_history=True)
+                                analytics = svc.get_analytics()
+                                folders = svc.db.list_folders()
+                                primary, folded = svc.partition_home_sessions(sessions, include_folded=False)
+                                enriched = [_enrich_session(s, s.to_dict(), live_verify=False) for s in sessions]
+                                return sessions, analytics, folders, primary, folded, enriched
+
+                            sessions, analytics, folders, primary, folded, enriched = await asyncio.to_thread(_poll_global)
+                            ov = analytics["overview"]
+                            fld_sig = ",".join(f"{f['folder_id']}:{f['name']}:{int(f['collapsed'])}" for f in folders)
+                            snap_sig = (
+                                f"{len(sessions)}:{ov['today_tokens']}:{ov['online_sessions']}:"
+                                f"{ov['working_count']}:{ov['waiting_count']}:{ov['unread_count']}:{fld_sig}:"
+                                f"{','.join(s['stable_key'] + ':' + s['status'] + ':' + ('1' if s['is_unread'] else '0') + ':' + ('1' if s.get('is_trashed') else '0') + ':' + (s.get('folder_id') or '') + ':' + (s.get('custom_title') or '') for s in enriched[:60])}"
+                            )
+                            if snap_sig != last_snap_sig:
+                                last_snap_sig = snap_sig
+                                payload = {
+                                    "type": "snapshot",
+                                    "overview": ov,
+                                    "folders": folders,
+                                    "projects": [p.to_dict() for p in svc._last_projects],
+                                    "sessions": enriched,
+                                    "home_session_keys": [s.stable_key for s in primary],
+                                    "folded_online_keys": [s.stable_key for s in folded],
+                                    "ts": int(time.time() * 1000),
+                                }
+                                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                            elif tick % 20 == 0:
+                                yield ": ping\n\n"
                     tick += 1
                     await asyncio.sleep(0.5)
                 except asyncio.CancelledError:
@@ -755,12 +723,27 @@ def create_app(
         index_html = dist_dir / "index.html"
 
         @app.get("/{full_path:path}")
-        def serve_spa(full_path: str):
+        def serve_spa(full_path: str, request: Request):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found")
-            target = dist_dir / full_path
-            if full_path and target.is_file():
-                return FileResponse(str(target))
-            return FileResponse(str(index_html))
+            if index_html.is_file():
+                page = index_html.read_text(encoding="utf-8")
+                if _is_authenticated_cookies(request.cookies):
+                    token_meta = (
+                        '<meta name="ccdash-write-token" content="'
+                        + html.escape(api_write_token, quote=True)
+                        + '" />'
+                    )
+                    if "</head>" in page:
+                        page = page.replace("</head>", token_meta + "</head>", 1)
+                return HTMLResponse(
+                    content=page,
+                    headers={
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
+            raise HTTPException(status_code=404, detail="Frontend build not found")
 
     return app

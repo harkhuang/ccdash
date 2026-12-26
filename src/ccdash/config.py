@@ -1,4 +1,4 @@
-"""CCDash 全局路径与运行时配置。"""
+"""CCDash 全局路径与运行时配置（仅 Claude Code）。"""
 
 from __future__ import annotations
 
@@ -14,19 +14,11 @@ class CCDashConfig:
     home_dir: Path
     data_dir: Path
     db_path: Path
-    managed_dir: Path
-    jump_log_path: Path
     claude_dir: Path
-    codex_dir: Path
     tmux_socket: str
-    desk_session_name: str
     web_host: str
     web_port: int
-    refresh_interval_ms: int
-    message_poll_ms: int
-    orchestration_interval_ms: int = 1000
-    web_token: str = ""
-    web_clients_dir: Path | None = None
+    web_password: str = ""
 
     @classmethod
     def from_env(cls) -> "CCDashConfig":
@@ -37,42 +29,21 @@ class CCDashConfig:
         claude_dir = Path(
             os.environ.get("CCDASH_CLAUDE_DIR", str(home_dir / ".claude"))
         ).resolve()
-        codex_dir = Path(
-            os.environ.get("CCDASH_CODEX_DIR", str(home_dir / ".codex"))
-        ).resolve()
         tmux_socket = os.environ.get("CCDASH_TMUX_SOCKET", "ccdash").strip() or "ccdash"
-        desk_session_name = os.environ.get("CCDASH_DESK_SESSION", "ccdash-desk").strip() or "ccdash-desk"
-        web_host = os.environ.get("CCDASH_WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        web_host = os.environ.get("CCDASH_WEB_HOST", "0.0.0.0").strip() or "0.0.0.0"
         web_port = int(os.environ.get("CCDASH_WEB_PORT", "18799"))
-        refresh_interval_ms = int(os.environ.get("CCDASH_REFRESH_MS", "1500"))
-        message_poll_ms = int(os.environ.get("CCDASH_MESSAGE_POLL_MS", "500"))
-        orchestration_interval_ms = int(os.environ.get("CCDASH_ORCH_INTERVAL_MS", "1000"))
-        web_token = os.environ.get("CCDASH_WEB_TOKEN", "").strip()
+        web_password = os.environ.get("CCDASH_WEB_PASSWORD", "").strip()
 
         return cls(
             home_dir=home_dir,
             data_dir=data_dir,
             db_path=data_dir / "ccdash.sqlite",
-            managed_dir=data_dir / "managed",
-            jump_log_path=data_dir / "jump.log",
             claude_dir=claude_dir,
-            codex_dir=codex_dir,
             tmux_socket=tmux_socket,
-            desk_session_name=desk_session_name,
             web_host=web_host,
             web_port=web_port,
-            refresh_interval_ms=refresh_interval_ms,
-            message_poll_ms=message_poll_ms,
-            orchestration_interval_ms=orchestration_interval_ms,
-            web_token=web_token,
-            web_clients_dir=data_dir / "web_clients",
+            web_password=web_password,
         )
-
-    @property
-    def resolved_web_clients_dir(self) -> Path:
-        return self.web_clients_dir or (self.data_dir / "web_clients")
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.managed_dir.mkdir(parents=True, exist_ok=True)
-        self.resolved_web_clients_dir.mkdir(parents=True, exist_ok=True)

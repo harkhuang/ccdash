@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-安装 Windows PowerShell `dash` 快捷函数（支持 `dash` 进入远端 TUI 与 `dash -Web` 打开远端 Web 工作台）。
+安装 Windows PowerShell `dash` 快捷函数（`dash` 加入远端共享的 Claude 会话，`dash -Web` 打开 Web 同步终端）。
 
 .DESCRIPTION
 - 自动备份已有 PowerShell Profile（如存在）
@@ -23,9 +23,6 @@ function dash {
     [CmdletBinding()]
     param(
         [switch]`$Web,
-        [switch]`$Doctor,
-        [ValidateSet("", "claude", "codex")]
-        [string]`$Start = "",
         [string]`$HostTarget = "$RemoteHost",
         [int]`$Port = $WebPort,
         [Parameter(ValueFromRemainingArguments = `$true)]
@@ -74,19 +71,8 @@ function dash {
         return
     }
 
-    if (`$Doctor) {
-        ssh `$HostTarget '~/.local/bin/ccdash doctor'
-        return
-    }
-
-    if (`$Start) {
-        `$joined = if (`$ExtraArgs) { (`$ExtraArgs -join " ") } else { "" }
-        ssh -t `$HostTarget "~/.local/bin/ccdash start `$Start `$joined"
-        return
-    }
-
-    # 默认直连共享 tmux DASH 终端总控工作台
-    ssh -t `$HostTarget '~/.local/bin/ccdash'
+    # 加入远端共享会话（只有一个会话时直接进入，多个则列表选择）
+    ssh -t `$HostTarget '~/.local/bin/ccdash attach'
 }
 $EndMarker
 "@

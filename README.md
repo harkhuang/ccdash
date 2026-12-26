@@ -1,85 +1,90 @@
-# CCDash V1.0 — 个人 AI 多 Agent 总控工作台
+# CCDash — Claude Code 多端原生同步工作台
 
-CCDash 是一套面向同时管理多个 **Claude Code** 与 **OpenAI Codex CLI** 会话的个人开发者总控工作台。采用**一套 Python + SQLite 数据核心、两个操作界面（Terminal TUI + Web Dashboard）**，后端统一运行在远端 Linux 开发机，Windows 本地零复杂服务依赖。
+CCDash 让**命令行终端**与 **Web 浏览器**共享同一个原生的 **Claude Code (`claude`)** 对话框。
 
-> 📘 **完整部署与配置步骤请阅读：[安装与运维手册 (docs/INSTALL.md)](docs/INSTALL.md)**
+你在自己最习惯的 Terminal 终端里直接敲 `claude`，打开浏览器点进该会话，看到的是一模一样的原生 Claude 交互终端——两边毫秒级双向实时同步，零学习成本、开机即用。
+
+> 完整部署、开机自启与日常操作请阅读：**[使用手册 (docs/USER_GUIDE.md)](docs/USER_GUIDE.md)**  
+> 技术原理与数据口径请阅读：**[架构说明 (docs/architecture.md)](docs/architecture.md)**
+
+---
+
+## 功能演示
+
+### 1. 命令行与 Web 1:1 原生实时同步
+在终端直接敲 `claude`，浏览器点开即为完全一致的原生交互终端，两端输入与流式输出毫秒级双向同步：
+
+![命令行与 Web 1:1 原生实时同步](docs/assets/demo-sync.gif)
+
+### 2. 文件夹拖拽分组、原地重命名与两层回收站
+按住对话直接拖放新建文件夹归组、双击重命名、点击即标为已读，并支持回收站恢复与二次确认彻底删除：
+
+![文件夹拖拽分组、重命名与两层回收站](docs/assets/demo-manage.gif)
+
+### 3. Claude Code 流量与 Token 统计
+今日 24 小时 / 近 7 日交互式趋势图，支持按文件夹分组独立核算每一类需求的 Token 消耗：
+
+![Claude Code 流量与 Token 统计](docs/assets/demo-usage.gif)
+
+---
 
 ## 核心特性
 
-- **全量 AI 会话感知**：自动发现原生 `claude` / `codex`、VS Code Remote SSH 终端、普通 SSH 终端、tmux 及历史会话，支持零 Token 在线实例与未关联进程（“待关联”）识别；内置 `ccdash doctor` 进程自检。
-- **外部终端原生集成（零 ccstart）**：安装器向远端 bash/zsh 注入透明托管钩子；在任意交互终端直接敲 `claude` / `codex` 即自动进入专用 tmux 托管，完整透传环境变量、原生 CLI/skill/快捷键体验不变，退出后回到原 shell；非交互调用/脚本/IDE 直接 spawn 一律透传不拦截。
-- **外部只读会话一键接管**：对未走托管的外部运行会话显示 `[只读]`，可在 TUI/Web/CLI 执行「接管」：身份核验 → SIGTERM → 超时 SIGKILL → 复核死亡 → 在托管终端原生 `resume`；`working` 状态需二次强确认，任何环节失败立即中止不双跑。
-- **双 Provider 独立适配**：分别针对 Claude Code（`~/.claude/sessions/<pid>.json` + `procStart` + 项目 JSONL）与 Codex CLI（`/proc/<pid>/fd` 锁文件绑定 + rollout JSONL + 只读 SQLite 历史回退）独立建模与 Token 去重统计。
-- **三维度独立状态**：运行状态（工作/等待/空闲/关闭/未知）、消息状态（醒目未读/已读）与操作能力（绿底黑粗体 `[进入]` / 灰色 `[只读]`）严格解耦，互不覆盖。
-- **鼠标优先的终端工作台 (TUI)**：深色高密度界面、精确 `wcwidth` CJK 宽度 HitMap 保证按钮纵向对齐，每终端独立单/双击仲裁，支持 `J` / `N` / `R` / `M` / `F12` / `/` 搜索 / 排序 / 趋势切换。
-- **多端共享与精准跳转**：基于专用 `tmux -L ccdash` 与原子 OSC-777 来源封包，支持多个终端共享同一 DASH 与同一 AI 会话，**谁点击进入谁切换，谁按 F12 谁独立返回**，执行 8 环身份校验与跳转后回读核验。
-- **现代深色 Web Dashboard**：FastAPI + 500ms SSE + React/TypeScript/Tailwind，提供 Overview、Projects、Sessions、Inbox、三栏 Messages 实时消息中心、Usage 用量分析与 Diagnostics 自检页面，与 TUI 共享单调已读水位。
-- **总控 Bot · 任务编排与调度**：自然语言目标由总控规划器拆成任务 DAG 草稿，确认后自动调度；支持依赖自动推进、优先级/并发上限、失败重试、人工审批门、手动完成/失败/重试/取消；每个任务在专用 tmux 原生 claude/codex 会话中执行，提示词自动注入并携带**上游依赖任务结果摘要**，随时可从 DASH `[进入]` 接管；Web「Orchestration 总控调度」页面与 `ccdash orch` CLI 全功能控制。
-- **对话式总控 Bot 指挥**：Web 对话面板与 `ccdash bot chat/ask` 支持自然语言查询状态与下达指挥（暂停/恢复/取消任务图，批准/拒绝/重试/完成/失败任务，改优先级/提示词，向运行中 agent 追加补充指令）；LLM 大脑产出结构化动作并经白名单预览，**所有变更动作人工确认后才由确定性执行器落地**；模型不可用时自动降级为本地规则解析。
+- **命令行与 Web 1:1 原生实时同步**
+  - 保持原有习惯，在任意终端直接运行 `claude` 即可自动共享，无需记忆额外启动命令；
+  - 浏览器点开在线会话直接进入同一个原生 Claude 终端（欢迎栏、额度状态栏、权限审批选择、`Shift+Tab` 模式切换、`Ctrl+C`/`Esc` 快捷键、中文输入法与多行粘贴完全一致）；
+  - 点开已关闭的历史会话时，后台自动在原工程目录以 `claude --resume` 无感恢复为原生对话框；命令行执行 `claude --resume <id>` 也会自动接入同一运行中终端，避免重复副本。
+- **文件夹拖拽分组与对话管理**
+  - 像桌面文件夹一样新建文件夹、按住对话直接**拖拽归组 / 拖到投放区新建文件夹 / 拖出分组**，支持折叠合并；
+  - 对话与文件夹均支持双击或一键原地重命名；
+  - **点击即标为已读**：点击任意对话瞬间消除未读状态；
+  - **两层删除管理**：支持一键移入**回收站**（随时一键恢复），以及回收站内二次确认**彻底删除 / 清空回收站**（同步清理原日志与进程，保留历史流量账单）。
+- **纯粹的 Claude Code 流量与 Token 统计**
+  - 4 张核心流量指标卡（今日总流量、输入/输出构成、缓存命中率、近 7 日累计）；
+  - 带即时悬浮数值提示的今日 24 小时 / 近 7 日趋势图；
+  - 支持按**文件夹分组**、工程、对话排行与模型明细查看消耗，点击排行对话直接跳转。
+- **开机即用与多人隔离**
+  - 通过 Linux `systemd --user` + `loginctl enable-linger` 自动注册开机自启服务，服务器重启后无需登录 SSH 自动运行；
+  - 支持自定义**启动端口**与**访问密码**，同一台服务器多位成员可各自运行独立端口与独立密码的实例，互不干扰。
+
+---
 
 ## 快速开始
 
-### 1. 远端 Linux 一键安装
+### 1. 一键安装并开启开机自启（Linux 主机）
+
 ```bash
 git clone https://github.com/harkhuang/ccdash.git ~/ccdash
 cd ~/ccdash
+# 默认无密码监听 18799 端口
 bash scripts/install-remote.sh
+
+# 推荐（多人共用服务器时）：指定独立端口与启动密码
+bash scripts/install-remote.sh --port 18800 --password 你的密码
 ```
 
-### 2. Windows PowerShell 快捷入口安装
-```powershell
-git clone https://github.com/harkhuang/ccdash.git "$env:USERPROFILE\Documents\ccdash"
-cd "$env:USERPROFILE\Documents\ccdash"
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -RemoteHost "<user>@<linux-host>"
-```
+脚本自动完成：创建 Python 环境 → 安装 `ccdash` 命令与 `claude` 无感共享 shim（写入 `~/.bashrc` / `~/.zshrc`）→ 构建 Web 前端 → 注册并启动 `systemd --user` 开机自启服务（默认监听 `0.0.0.0:18799`，密码以 `0600` 权限写入用户服务配置，不在进程参数中明文暴露）。
 
-### 3. 日常使用
-- **PowerShell**：
-  ```powershell
-  dash             # 进入共享终端总控工作台 (TUI)
-  dash -Web        # 自动建立 SSH 隧道并在浏览器打开 Web 总控工作台
-  dash -Doctor     # 运行远端环境与进程发现自检
-  ```
-- **远端 Linux / VS Code 交互终端**（安装后新开终端或 `source ~/.bashrc` / `source ~/.zshrc` 后生效）：
-  ```bash
-  claude [原生参数...]   # 自动透明托管；也可 ccdash start claude 显式启动
-  codex  [原生参数...]   # 自动透明托管；也可 ccdash start codex 显式启动
-  ccdash takeover claude <session-id>   # 接管外部只读会话（终止旧进程后在托管终端 resume）
-  ```
-  说明：`ccstart` / `cxstart` 旧包装已移除；仅远端 Linux 交互式 bash/zsh 覆盖，非交互调用与本地 Windows claude 不在托管范围。
+### 2. 日常使用
 
-- **任务编排 / 总控 Bot 调度**（Web 服务运行时会自动后台 tick；无 Web 时用 `ccdash orch run`）：
-  ```bash
-  ccdash orch plan "给结算模块增加退款接口并补测试"   # 自然语言 -> DAG 草稿，确认后 activate
-  ccdash orch create tasks.json                      # 声明式 JSON/YAML 任务图直接创建
-  ccdash orch list / show <graph_id> / tick
-  ccdash orch activate|pause|resume|cancel <graph_id>
-  ccdash orch approve|reject <graph_id> <task_key>
-  ccdash orch complete|fail <graph_id> <task_key> [--result/--reason ...]
-  ccdash orch retry <graph_id> <task_key>
-  ccdash bot ask "查看状态" / "批准 migrate" / "把 implement 优先级设为 20" --graph <gid>
-  ccdash bot chat [--graph <gid>]          # 交互式总控对话（变更动作逐条确认）
-  ccdash bot confirm <message_id> / cancel <message_id> / history
-  ```
-  Web 左侧进入 **Orchestration 总控调度** 页面：自然语言生成 DAG 草稿、可视化任务依赖与状态、审批/重试/手动完成、事件时间线。任务完成判定基于 agent 回复中的 `CCDASH_TASK_DONE` / `CCDASH_TASK_FAIL: <原因>` 标记（调度器自动追加到提示词；也可人工标记），任务图 JSON 示例见 `docs/INSTALL.md`。
+- **新开一个终端窗口**，照常直接敲 `claude` 开始工作；
+- 浏览器访问 `http://<服务器IP>:18799`（或本机 `http://127.0.0.1:18799`）；
+- 左侧固定导航栏在三个视图间随时切换：
+  1. **会话管理**：按文件夹拖拽分组、重命名对话、一键移入回收站或进入回收站恢复/彻底删除；
+  2. **对话终端**：点开任意会话即刻进入与命令行完全一致的原生 Claude 终端（可切“文本记录”便于长文复制）；
+  3. **流量统计**：查看今日/7 日趋势、各文件夹分组流量占比与对话消耗排行。
 
-## 终端工作台 (TUI) 交互速查
+---
 
-| 区域与操作 | 动作 |
+## 常用命令
+
+| 命令 | 说明 |
 |---|---|
-| 绿色粗体 **`[进入]`** | 单击立即将发起终端精准切入原 Claude / Codex 会话 |
-| 灰色 **`[只读]`** | 单击打开该会话实时消息页 |
-| **运行状态**（工作/等待/空闲/关闭/未知） | 单击进入会话详情与终端诊断（不标已读） |
-| **未读标记**或**会话正文** | 单击打开实时消息页；双击会话正文直达原会话 |
-| **PROJECTS 工程行** | 单击进工程详情；双击仅当该工程全部候选中只有 1 条且可跳时直达 |
-
-快捷键：`J` 进入 · `N` 下一等待 · `R` 阅读 · `M` 标已读 · `F12` 独立回看板 · `Enter` 详情 · `Esc` 返回 · `Tab` 切区/下一未读 · `/` 搜索 · `s` 排序 · `f` 筛选 · `t` 趋势周期 · `D` 自检 · `Q` 仅退出看板
-
-## 文档索引
-- [安装与运维手册](docs/INSTALL.md)
-- [架构设计文档](docs/architecture.md)
-- [Claude / Codex Provider 适配与统计口径说明](docs/providers.md)
-- [测试与验收报告](docs/test-report.md)
-
-## 开源协议
-本项目采用 [MIT License](LICENSE) 开源。
+| `claude` | 原生启动 Claude Code（交互终端自动多端同步；`-p`/管道/子命令原样直通） |
+| `ccdash ls` | 查看当前正在运行的共享 Claude 会话 |
+| `ccdash attach [名称]` | 在另一个命令行终端加入同一个运行中的 Claude 会话（`Ctrl-b d` 脱离） |
+| `CCDASH_BYPASS=1 claude` | 单次临时绕过共享，纯独立运行 |
+| `bash scripts/ccdash-service.sh restart --port 18800 --password 密码` | 修改监听端口与访问密码并重启开机自启服务 |
+| `ccdash web --port 18800 --password 密码` | 前台手动指定端口与密码启动 Web 服务 |
+| `bash scripts/ccdash-service.sh status` | 查看开机自启与 Web 服务状态（支持 `start/stop/restart/logs`） |
+| `bash scripts/uninstall-remote.sh` | 安全卸载服务与 shim（不终止正在运行的 Claude 会话） |

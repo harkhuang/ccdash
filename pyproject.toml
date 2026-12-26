@@ -4,16 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ccdash"
-version = "1.0.0"
-description = "CCDash — 个人 AI 多 Agent 总控工作台 (Claude Code + Codex CLI)"
+version = "2.0.0"
+description = "CCDash — 多终端 + Web 原生同步 Claude Code 会话"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
-    "websockets>=12.0",
-    "wcwidth>=0.2.13",
-    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

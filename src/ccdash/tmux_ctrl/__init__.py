@@ -1,18 +1,5 @@
-"""tmux 控制模块（共享工作台、精准跳转、受管启动）。"""
+"""tmux 控制模块：共享启动 / 列表 / 接入。"""
 
-from .jump import execute_jump, log_jump_event
-from .launcher import start_managed_session, start_resumed_session, start_task_session, start_transparent_session
-from .server import TmuxClientInfo, TmuxController, TmuxError, TmuxPaneInfo
+from .server import TmuxController, TmuxError, TmuxPaneInfo
 
-__all__ = [
-    "TmuxClientInfo",
-    "TmuxController",
-    "TmuxError",
-    "TmuxPaneInfo",
-    "execute_jump",
-    "log_jump_event",
-    "start_managed_session",
-    "start_resumed_session",
-    "start_task_session",
-    "start_transparent_session",
-]
+__all__ = ["TmuxController", "TmuxError", "TmuxPaneInfo"]

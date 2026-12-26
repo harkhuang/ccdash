@@ -2,74 +2,87 @@ import React, { useCallback, useEffect, useState } from 'react'
 import {
   Activity,
   BarChart3,
-  FolderGit2,
-  GitBranch,
-  Inbox,
-  KeyRound,
-  LayoutDashboard,
-  ListTree,
-  MessageSquareText,
+  FolderTree,
+  Lock,
+  LogOut,
   RefreshCw,
-  SquareTerminal,
-  Stethoscope,
   Terminal,
-  X,
 } from 'lucide-react'
 import {
-  UnauthorizedError,
+  AuthRequiredError,
+  createFolderApi,
+  deleteFolderApi,
+  deleteSessionPermanentlyApi,
+  emptyTrashApi,
   fetchAuthStatus,
   fetchBootstrap,
   fmtTokens,
-  loginAuth,
-  takeoverSession,
+  loginWithPassword,
+  logoutAuth,
+  markSessionRead,
+  restoreSessionApi,
+  trashSessionApi,
+  updateFolderApi,
+  updateSessionMetaApi,
 } from './api'
-import type { BootstrapPayload, NavPage, Provider, Session } from './types'
-import { DiagnosticsPage } from './components/DiagnosticsPage'
-import { InboxPage } from './components/InboxPage'
+import type { BootstrapPayload, FolderItem, NavPage, Session } from './types'
 import { MessagesPage } from './components/MessagesPage'
-import { OrchestrationPage } from './components/OrchestrationPage'
-import { OverviewPage } from './components/OverviewPage'
-import { ProjectsPage } from './components/ProjectsPage'
 import { SessionsPage } from './components/SessionsPage'
-import { CopyCommandBar, ProviderBadge, StatusBadge } from './components/StatusBadge'
-import { OpenTerminalTab, TerminalWorkspace } from './components/TerminalWorkspace'
 import { UsagePage } from './components/UsagePage'
 
+export function getSessionDisplayName(s: Session): string {
+  const custom = (s.custom_title || '').trim()
+  if (custom) return custom
+  const disp = (s.display_name || '').trim()
+  if (disp) return disp
+  const title = (s.title || '').trim()
+  if (title && !title.startsWith('claude 会话')) return title
+  return `${s.project_name} 对话`
+}
+
 export default function App() {
-  const [page, setPage] = useState<NavPage>('overview')
+  const [authState, setAuthState] = useState<'checking' | 'locked' | 'ready'>('checking')
+  const [passwordRequired, setPasswordRequired] = useState(false)
+  const [loginPassword, setLoginPassword] = useState('')
+  const [loginError, setLoginError] = useState<string | null>(null)
+  const [loginBusy, setLoginBusy] = useState(false)
+
+  const [page, setPage] = useState<NavPage>('sessions')
   const [data, setData] = useState<BootstrapPayload | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null)
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
-  const [inspectSession, setInspectSession] = useState<Session | null>(null)
   const [sseConnected, setSseConnected] = useState(false)
-  const [takeoverMsg, setTakeoverMsg] = useState<string | null>(null)
-  const [takeoverBusy, setTakeoverBusy] = useState(false)
+  const [sseDisconnectedOnce, setSseDisconnectedOnce] = useState(false)
 
-  // 访问鉴权状态（当后端设置了 CCDASH_WEB_TOKEN 时激活）
-  const [authRequired, setAuthRequired] = useState(false)
-  const [authenticated, setAuthenticated] = useState(true)
-  const [tokenInput, setTokenInput] = useState('')
-  const [authBusy, setAuthBusy] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
-
-  // 全局持久共享终端多标签与底部常驻抽屉状态（跨页面切换保持 WebSocket 不断流）
-  const [openTerminalTabs, setOpenTerminalTabs] = useState<OpenTerminalTab[]>([])
-  const [activeTerminalSession, setActiveTerminalSession] = useState<string | null>(null)
-  const [splitTerminalSession, setSplitTerminalSession] = useState<string | null>(null)
-  const [drawerVisible, setDrawerVisible] = useState<boolean>(false)
-  const [drawerExpanded, setDrawerExpanded] = useState<boolean>(true)
+  useEffect(() => {
+    let cancelled = false
+    fetchAuthStatus()
+      .then((st) => {
+        if (cancelled) return
+        setPasswordRequired(Boolean(st.password_required))
+        setAuthState(st.authenticated ? 'ready' : 'locked')
+      })
+      .catch(() => {
+        if (!cancelled) setAuthState('ready')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const loadBootstrap = useCallback(async () => {
     try {
       const payload = await fetchBootstrap()
-      setData(payload)
+      setData({
+        ...payload,
+        folders: payload.folders ?? [],
+      })
       setError(null)
-      setAuthenticated(true)
     } catch (e) {
-      if (e instanceof UnauthorizedError) {
-        setAuthRequired(true)
-        setAuthenticated(false)
+      if (e instanceof AuthRequiredError) {
+        setPasswordRequired(true)
+        setData(null)
+        setAuthState('locked')
         return
       }
       setError(e instanceof Error ? e.message : '加载失败')
@@ -77,24 +90,23 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    fetchAuthStatus()
-      .then((st) => {
-        setAuthRequired(st.auth_required)
-        setAuthenticated(st.authenticated)
-        if (st.authenticated) {
-          loadBootstrap()
-        }
-      })
-      .catch(() => {
-        loadBootstrap()
-      })
-  }, [loadBootstrap])
-
-  useEffect(() => {
-    if (!authenticated) return
+    if (authState !== 'ready') return
+    loadBootstrap()
+    let hadDisconnect = false
     const es = new EventSource('/api/stream')
-    es.onopen = () => setSseConnected(true)
-    es.onerror = () => setSseConnected(false)
+    es.onopen = () => {
+      setSseConnected(true)
+      if (hadDisconnect) {
+        hadDisconnect = false
+        setSseDisconnectedOnce(false)
+        loadBootstrap()
+      }
+    }
+    es.onerror = () => {
+      setSseConnected(false)
+      hadDisconnect = true
+      setSseDisconnectedOnce(true)
+    }
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
@@ -104,6 +116,7 @@ export default function App() {
               ? {
                   ...prev,
                   overview: msg.overview,
+                  folders: msg.folders ?? prev.folders ?? [],
                   projects: msg.projects,
                   sessions: msg.sessions,
                   home_session_keys: msg.home_session_keys ?? prev.home_session_keys,
@@ -118,219 +131,429 @@ export default function App() {
       }
     }
     return () => es.close()
-  }, [authenticated, loadBootstrap])
+  }, [authState, loadBootstrap])
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!tokenInput.trim() || authBusy) return
-    setAuthBusy(true)
-    setAuthError(null)
+    if (loginBusy) return
+    setLoginBusy(true)
+    setLoginError(null)
     try {
-      await loginAuth(tokenInput.trim())
-      setAuthenticated(true)
-      setTokenInput('')
-      await loadBootstrap()
+      await loginWithPassword(loginPassword)
+      setLoginPassword('')
+      setAuthState('ready')
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '验证失败')
+      setLoginError(err instanceof Error ? err.message : '密码错误')
     } finally {
-      setAuthBusy(false)
+      setLoginBusy(false)
     }
   }
 
-  const openTerminalTab = useCallback(
-    (tab: OpenTerminalTab) => {
-      setOpenTerminalTabs((prev) => {
-        const exists = prev.some((t) => t.tmuxSession === tab.tmuxSession)
-        if (exists) {
-          return prev.map((t) => (t.tmuxSession === tab.tmuxSession ? { ...t, ...tab } : t))
-        }
-        return [...prev, tab]
-      })
-      setActiveTerminalSession(tab.tmuxSession)
-      if (page !== 'terminals') {
-        setDrawerVisible(true)
-        setDrawerExpanded(true)
+  const handleLogout = async () => {
+    try {
+      await logoutAuth()
+    } catch {
+      // ignore
+    }
+    setData(null)
+    setSseConnected(false)
+    setSseDisconnectedOnce(false)
+    setLoginError(null)
+    setAuthState('locked')
+  }
+
+  // 点击或打开任意对话框即刻将其标记为已读（0ms 乐观清除未读 + 同步持久化后端）
+  const acknowledgeSessionImmediate = useCallback((s: Session) => {
+    setData((prev) => {
+      if (!prev) return prev
+      const target = prev.sessions.find((item) => item.stable_key === s.stable_key)
+      if (!target || !target.is_unread) return prev
+      const nextSessions = prev.sessions.map((item) =>
+        item.stable_key === s.stable_key ? { ...item, is_unread: false, unread_count: 0 } : item
+      )
+      const nextUnreadTotal = nextSessions.reduce((acc, item) => acc + (item.is_unread ? 1 : 0), 0)
+      return {
+        ...prev,
+        overview: { ...prev.overview, unread_count: nextUnreadTotal },
+        sessions: nextSessions,
       }
-    },
-    [page]
-  )
-
-  const openSessionTerminal = useCallback(
-    (s: Session) => {
-      const tsess = s.terminal?.tmux_session || s.entry?.tmux_session
-      if (!tsess) return
-      openTerminalTab({
-        tmuxSession: tsess,
-        title: `${s.project_name} (${tsess})`,
-        provider: s.provider,
-        cwd: s.cwd,
-        sshAttachCommand: s.entry?.powershell_command,
-        localAttachCommand: s.entry?.remote_command,
-      })
-    },
-    [openTerminalTab]
-  )
-
-  const openTmuxSessionDirect = useCallback(
-    (tmuxSession: string, title?: string, provider: Provider = 'shell', cwd?: string) => {
-      openTerminalTab({
-        tmuxSession,
-        title: title || tmuxSession,
-        provider,
-        cwd,
-      })
-    },
-    [openTerminalTab]
-  )
-
-  const detachTerminalTab = useCallback((tmuxSession: string) => {
-    setOpenTerminalTabs((prev) => {
-      const next = prev.filter((t) => t.tmuxSession !== tmuxSession)
-      setActiveTerminalSession((cur) => (cur === tmuxSession ? next[next.length - 1]?.tmuxSession || null : cur))
-      setSplitTerminalSession((cur) => (cur === tmuxSession ? null : cur))
-      if (next.length === 0) {
-        setDrawerVisible(false)
-      }
-      return next
     })
+    if (s.is_unread || s.latest_completed_msg_ts_ms > 0) {
+      markSessionRead(s.provider, s.session_id, {
+        message_id: s.latest_completed_msg_id,
+        timestamp_ms: s.latest_completed_msg_ts_ms,
+        ordinal: s.latest_completed_msg_ordinal,
+        source: 'web:click_open',
+      }).catch(() => {})
+    }
   }, [])
 
-  const handleTakeover = async (s: Session) => {
-    if (takeoverBusy) return
-    if (s.status === 'working') {
-      const ok1 = window.confirm(
-        `原进程 PID=${s.runtime?.pid ?? '?'} 当前正在工作，接管可能丢失本轮尚未落盘的输出。\n继续进入二次强确认？`
-      )
-      if (!ok1) return
-      const ok2 = window.confirm(
-        `【强确认】即将终止外部进程并在托管终端 resume。\n顺序：身份核验 → SIGTERM → 等待→SIGKILL → 复核死亡 → resume；任一步失败中止。\n确认执行？`
-      )
-      if (!ok2) return
-    } else {
-      const ok = window.confirm(
-        `确认接管 ${s.provider}:${s.session_id.slice(0, 12)}？\n将终止外部进程 PID=${s.runtime?.pid ?? '?'}，再在托管终端原生 resume 并直接打开网页终端。`
-      )
-      if (!ok) return
-    }
-    setTakeoverBusy(true)
-    setTakeoverMsg(null)
-    try {
-      const res = await takeoverSession(s.provider, s.session_id, s.status === 'working')
-      if (res.ok) {
-        setTakeoverMsg(`接管成功：原 PID=${res.killed_pid} 已终止，托管 resume -> ${res.tmux_session}/${res.tmux_pane}`)
-        await loadBootstrap()
-        if (res.tmux_session) {
-          setInspectSession(null)
-          openTmuxSessionDirect(res.tmux_session, `${s.project_name} (${res.tmux_session})`, s.provider, s.cwd)
-        }
-      } else {
-        setTakeoverMsg(`接管失败：${res.reason}`)
+  const selectSessionByKey = useCallback(
+    (key: string) => {
+      setSelectedSessionKey(key)
+      const hit = data?.sessions.find((s) => s.stable_key === key)
+      if (hit) {
+        acknowledgeSessionImmediate(hit)
       }
-    } catch (e) {
-      setTakeoverMsg(e instanceof Error ? e.message : '接管请求失败')
-    } finally {
-      setTakeoverBusy(false)
+    },
+    [data?.sessions, acknowledgeSessionImmediate]
+  )
+
+  const openSession = useCallback(
+    (s: Session) => {
+      setSelectedSessionKey(s.stable_key)
+      acknowledgeSessionImmediate(s)
+      setPage('messages')
+    },
+    [acknowledgeSessionImmediate]
+  )
+
+  // 当正停留在对话页面观看当前激活会话，若有新回复进来也自动标为已读
+  useEffect(() => {
+    if (page !== 'messages' || !data || data.sessions.length === 0) return
+    const active =
+      (selectedSessionKey && data.sessions.find((s) => s.stable_key === selectedSessionKey)) ||
+      data.sessions[0]
+    if (active && active.is_unread) {
+      acknowledgeSessionImmediate(active)
     }
-  }
+  }, [page, selectedSessionKey, data, acknowledgeSessionImmediate])
 
-  const openMessages = (s: Session) => {
-    setSelectedSessionKey(s.stable_key)
-    setPage('messages')
-  }
+  // ── 文件夹与对话命名乐观管理操作 ───────────────────────────────────────────
 
-  const openProject = (projectKey: string) => {
-    setSelectedProjectKey(projectKey)
-    setPage('projects')
-  }
-
-  const jumpableOnlineCount = data ? data.sessions.filter((s) => s.is_online && s.can_jump).length : 0
-
-  const navItems: Array<{ id: NavPage; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
-    { id: 'overview', label: 'Overview 总览', icon: LayoutDashboard },
-    {
-      id: 'terminals',
-      label: 'Terminals 共享终端',
-      icon: SquareTerminal,
-      badge: openTerminalTabs.length || jumpableOnlineCount || undefined,
+  const handleCreateFolder = useCallback(
+    async (name: string, initialSession?: Session): Promise<FolderItem | null> => {
+      const clean = name.trim() || '新建文件夹'
+      try {
+        const res = await createFolderApi(clean, initialSession?.session_id)
+        setData((prev) => {
+          if (!prev) return prev
+          const nextSessions = initialSession
+            ? prev.sessions.map((s) =>
+                s.stable_key === initialSession.stable_key
+                  ? { ...s, folder_id: res.folder.folder_id }
+                  : s
+              )
+            : prev.sessions
+          return { ...prev, folders: res.folders, sessions: nextSessions }
+        })
+        return res.folder
+      } catch {
+        return null
+      }
     },
-    { id: 'projects', label: 'Projects 工程', icon: FolderGit2 },
-    { id: 'sessions', label: 'Sessions 会话', icon: ListTree, badge: data?.overview.online_sessions },
-    {
-      id: 'inbox',
-      label: 'Inbox 待处理',
-      icon: Inbox,
-      badge: (data?.overview.waiting_count || 0) + (data?.overview.unread_count || 0),
+    []
+  )
+
+  const handleUpdateFolder = useCallback(
+    async (folderId: string, patch: { name?: string; collapsed?: boolean }) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          folders: (prev.folders || []).map((f) =>
+            f.folder_id === folderId
+              ? {
+                  ...f,
+                  ...(patch.name !== undefined ? { name: patch.name.trim() || f.name } : {}),
+                  ...(patch.collapsed !== undefined ? { collapsed: patch.collapsed } : {}),
+                }
+              : f
+          ),
+        }
+      })
+      try {
+        const res = await updateFolderApi(folderId, patch)
+        setData((prev) => (prev ? { ...prev, folders: res.folders } : prev))
+      } catch {
+        loadBootstrap()
+      }
     },
-    { id: 'messages', label: 'Messages 消息中心', icon: MessageSquareText, badge: data?.overview.unread_count },
-    { id: 'usage', label: 'Usage 用量分析', icon: BarChart3 },
-    { id: 'orchestration', label: 'Orchestration 总控调度', icon: GitBranch },
-    { id: 'diagnostics', label: 'Diagnostics 诊断', icon: Stethoscope },
+    [loadBootstrap]
+  )
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          folders: (prev.folders || []).filter((f) => f.folder_id !== folderId),
+          sessions: prev.sessions.map((s) =>
+            s.folder_id === folderId ? { ...s, folder_id: null } : s
+          ),
+        }
+      })
+      try {
+        const res = await deleteFolderApi(folderId)
+        setData((prev) => (prev ? { ...prev, folders: res.folders } : prev))
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleRenameSession = useCallback(
+    async (s: Session, customTitle: string) => {
+      const clean = customTitle.trim()
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.map((item) => {
+            if (item.stable_key !== s.stable_key) return item
+            const fallback =
+              item.title && !item.title.startsWith('claude 会话')
+                ? item.title
+                : `${item.project_name} 对话`
+            return {
+              ...item,
+              custom_title: clean,
+              display_name: clean || fallback,
+            }
+          }),
+        }
+      })
+      try {
+        await updateSessionMetaApi(s.provider, s.session_id, { custom_title: clean })
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleMoveSessionToFolder = useCallback(
+    async (s: Session, folderId: string | null) => {
+      if ((s.folder_id || null) === folderId) return
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          // 拖入某文件夹时自动展开该文件夹，反馈清晰自然
+          folders: folderId
+            ? (prev.folders || []).map((f) =>
+                f.folder_id === folderId ? { ...f, collapsed: false } : f
+              )
+            : prev.folders,
+          sessions: prev.sessions.map((item) =>
+            item.stable_key === s.stable_key ? { ...item, folder_id: folderId } : item
+          ),
+        }
+      })
+      try {
+        await updateSessionMetaApi(s.provider, s.session_id, { folder_id: folderId })
+        if (folderId) {
+          updateFolderApi(folderId, { collapsed: false }).catch(() => {})
+        }
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleTrashSession = useCallback(
+    async (s: Session) => {
+      const nowMs = Date.now()
+      setData((prev) => {
+        if (!prev) return prev
+        const nextSessions = prev.sessions.map((item) =>
+          item.stable_key === s.stable_key
+            ? { ...item, is_trashed: true, trashed_at_ms: nowMs, is_unread: false, unread_count: 0 }
+            : item
+        )
+        const nextUnread = nextSessions.filter((x) => !x.is_trashed && x.is_unread).length
+        const nextOnline = nextSessions.filter((x) => !x.is_trashed && x.is_online).length
+        return {
+          ...prev,
+          overview: { ...prev.overview, unread_count: nextUnread, online_sessions: nextOnline },
+          sessions: nextSessions,
+        }
+      })
+      if (selectedSessionKey === s.stable_key) {
+        const nextActive = (data?.sessions || []).find(
+          (item) => !item.is_trashed && !item.is_unlinked && item.stable_key !== s.stable_key
+        )
+        setSelectedSessionKey(nextActive ? nextActive.stable_key : null)
+      }
+      try {
+        await trashSessionApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [data?.sessions, selectedSessionKey, loadBootstrap]
+  )
+
+  const handleRestoreSession = useCallback(
+    async (s: Session) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.map((item) =>
+            item.stable_key === s.stable_key
+              ? { ...item, is_trashed: false, trashed_at_ms: 0 }
+              : item
+          ),
+        }
+      })
+      try {
+        await restoreSessionApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleDeleteSessionPermanently = useCallback(
+    async (s: Session) => {
+      setData((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          sessions: prev.sessions.filter((item) => item.stable_key !== s.stable_key),
+        }
+      })
+      try {
+        await deleteSessionPermanentlyApi(s.provider, s.session_id)
+      } catch {
+        loadBootstrap()
+      }
+    },
+    [loadBootstrap]
+  )
+
+  const handleEmptyTrash = useCallback(async () => {
+    setData((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        sessions: prev.sessions.filter((item) => !item.is_trashed),
+      }
+    })
+    try {
+      await emptyTrashApi()
+    } catch {
+      loadBootstrap()
+    }
+  }, [loadBootstrap])
+
+  const activeSessions = (data?.sessions || []).filter((s) => !s.is_trashed)
+  const trashedSessions = (data?.sessions || []).filter((s) => s.is_trashed)
+
+  const navItems: Array<{
+    id: NavPage
+    label: string
+    icon: React.ComponentType<{ className?: string }>
+    badge?: number
+  }> = [
+    {
+      id: 'sessions',
+      label: '会话管理',
+      icon: FolderTree,
+      badge: data?.overview.online_sessions,
+    },
+    {
+      id: 'messages',
+      label: '对话终端',
+      icon: Terminal,
+      badge: data?.overview.unread_count,
+    },
+    {
+      id: 'usage',
+      label: '流量统计',
+      icon: BarChart3,
+    },
   ]
 
-  if (authRequired && !authenticated) {
+  const isWorkspacePage = page === 'messages'
+
+  if (authState === 'checking') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#090d16] p-4 text-slate-200">
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#090d16] text-xs text-slate-400">
+        正在连接 CCDash...
+      </div>
+    )
+  }
+
+  if (authState === 'locked') {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-[#090d16] px-4 text-slate-200">
         <form
-          onSubmit={handleAuthSubmit}
-          className="w-full max-w-sm space-y-4 rounded-xl border border-slate-800 bg-[#0d1421] p-6 text-xs shadow-2xl"
+          onSubmit={handleLoginSubmit}
+          className="w-full max-w-sm rounded-xl border border-slate-800/90 bg-[#0b101b] p-6 shadow-2xl"
         >
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
+          <div className="mb-5 flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-500 font-mono text-sm font-extrabold text-slate-950">
               CC
             </div>
             <div>
-              <div className="text-sm font-bold text-white">CCDash 共享终端安全门禁</div>
-              <div className="text-[11px] text-slate-400">当前主机已开启 CCDASH_WEB_TOKEN 访问鉴权</div>
+              <h1 className="text-base font-bold tracking-tight text-white">CCDash</h1>
+              <p className="text-xs text-slate-400">请输入启动密码以访问工作台</p>
             </div>
           </div>
-          <div>
-            <label className="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-300">
-              <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
-              <span>请输入访问口令</span>
-            </label>
+
+          <label className="mb-1.5 block text-xs text-slate-400" htmlFor="ccdash-login-pwd">
+            访问密码
+          </label>
+          <div className="relative">
+            <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
             <input
+              id="ccdash-login-pwd"
               type="password"
               autoFocus
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="CCDASH_WEB_TOKEN"
-              className="w-full rounded border border-slate-700 bg-[#090d16] px-3 py-2 font-mono text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+              autoComplete="current-password"
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              placeholder="输入访问密码"
+              className="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 py-2.5 pl-9 pr-3 text-sm text-white placeholder-slate-500 outline-none transition focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/40"
             />
           </div>
-          {authError && (
-            <div className="rounded border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-rose-300">{authError}</div>
+
+          {loginError && (
+            <div className="mt-2.5 rounded-md border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs text-red-300">
+              {loginError}
+            </div>
           )}
+
           <button
             type="submit"
-            disabled={authBusy || !tokenInput.trim()}
-            className="w-full rounded bg-emerald-500 py-2 font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            disabled={loginBusy || !loginPassword}
+            className="mt-4 w-full rounded-lg bg-emerald-500 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {authBusy ? '验证中...' : '解锁进入工作台'}
+            {loginBusy ? '验证中...' : '解锁进入'}
           </button>
         </form>
       </div>
     )
   }
 
-  const showWorkspaceInPage = page === 'terminals'
-  const showWorkspaceInDrawer = page !== 'terminals' && drawerVisible
-  const keepWorkspaceHiddenAlive = page !== 'terminals' && !drawerVisible && openTerminalTabs.length > 0
-
   return (
-    <div className="flex h-screen overflow-hidden bg-[#090d16] text-slate-200">
-      {/* 左侧固定导航栏 */}
-      <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b]">
-        <div className="flex items-center gap-2 border-b border-slate-800/80 px-4 py-3.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-[#090d16] text-slate-200">
+      {/* 全局最左侧固定导航栏：永久常驻 */}
+      <aside
+        data-testid="global-left-nav"
+        className="flex w-48 shrink-0 flex-col border-r border-slate-800/90 bg-[#0b101b] lg:w-52"
+      >
+        <button
+          type="button"
+          onClick={() => setPage('sessions')}
+          className="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-3.5 text-left transition hover:bg-slate-800/30"
+        >
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-500 font-mono text-xs font-extrabold text-slate-950">
             CC
           </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight text-white">CCDash</div>
-            <div className="text-[10px] text-slate-500">AI &amp; 共享终端总控工作台</div>
+          <div className="min-w-0">
+            <div className="truncate text-sm font-bold tracking-tight text-white">CCDash</div>
+            <div className="truncate text-[10px] text-slate-400">Claude 多端同步工作台</div>
           </div>
-        </div>
+        </button>
 
-        <nav className="flex-1 space-y-1 p-2.5 text-xs">
+        <nav className="flex-1 space-y-1 p-2.5 text-xs" aria-label="主导航栏">
           {navItems.map((item) => {
             const Icon = item.icon
             const active = page === item.id
@@ -339,24 +562,23 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setPage(item.id)}
-                className={`flex w-full items-center justify-between rounded-md px-3 py-2 font-medium transition ${
+                aria-current={active ? 'page' : undefined}
+                className={`flex w-full items-center justify-between rounded-md px-3 py-2.5 font-medium transition ${
                   active
-                    ? 'bg-slate-800/90 text-white shadow-sm'
-                    : 'text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
+                    ? 'bg-emerald-500/15 text-white ring-1 ring-emerald-500/30'
+                    : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-100'
                 }`}
               >
-                <span className="flex items-center gap-2.5">
-                  <Icon className={`h-4 w-4 ${active ? 'text-emerald-400' : 'text-slate-500'}`} />
-                  {item.label}
+                <span className="flex items-center gap-2.5 truncate">
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-emerald-400' : 'text-slate-500'}`} />
+                  <span className="truncate">{item.label}</span>
                 </span>
                 {item.badge !== undefined && item.badge > 0 && (
                   <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                      item.id === 'inbox' || item.id === 'messages'
+                    className={`ml-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                      item.id === 'messages'
                         ? 'bg-orange-500/20 text-orange-300'
-                        : item.id === 'terminals'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-slate-800 text-slate-300'
+                        : 'bg-slate-800 text-slate-300'
                     }`}
                   >
                     {item.badge}
@@ -367,274 +589,142 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-800/80 px-4 py-3 text-[11px] text-slate-500">
-          <div className="flex items-center gap-1.5">
-            <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-            <span>{sseConnected ? 'SSE 实时同步已连接' : '重连中...'}</span>
+        <div className="space-y-2 border-t border-slate-800/80 px-3.5 py-3 text-[11px] text-slate-500">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${sseConnected ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+              <span>{sseConnected ? '实时同步在线' : '重连中...'}</span>
+            </span>
+            <button
+              type="button"
+              onClick={loadBootstrap}
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              title="立即刷新"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
           </div>
-          <div className="mt-1 font-mono text-[10px]">{data?.host || 'remote'} · v{data?.version || '1.0.0'}</div>
+          {data && (
+            <div className="font-mono text-[10px] text-slate-400">
+              今日 {fmtTokens(data.overview.today_tokens)} · 在线 {data.overview.online_sessions}
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
+            <div className="truncate font-mono text-[10px] text-slate-600">
+              {data?.host || 'local'} · v{data?.version || '2.0.0'}
+            </div>
+            {passwordRequired && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                title="锁定并退出登录"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>退出</span>
+              </button>
+            )}
+          </div>
         </div>
       </aside>
 
       {/* 右侧主内容区 */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-800/90 bg-[#0d1320] px-5">
-          <div className="flex items-center gap-3 text-xs">
-            <Activity className="h-4 w-4 text-emerald-400" />
-            <span className="font-semibold text-slate-100">
-              {navItems.find((n) => n.id === page)?.label}
-            </span>
-            {data && (
-              <span className="hidden font-mono text-[11px] text-slate-500 md:inline">
-                今日 {fmtTokens(data.overview.today_tokens)} · 工作 {data.overview.working_count} · 等待 {data.overview.waiting_count} · 未读 {data.overview.unread_count}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {!isWorkspacePage && (
+          <header className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/90 bg-[#0d1320] px-5">
+            <div className="flex items-center gap-3 text-xs">
+              <Activity className="h-4 w-4 text-emerald-400" />
+              <span className="font-semibold text-slate-100">
+                {navItems.find((n) => n.id === page)?.label}
               </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            {page !== 'terminals' && openTerminalTabs.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setDrawerVisible((v) => !v)
-                  setDrawerExpanded(true)
-                }}
-                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
-              >
-                <SquareTerminal className="h-3.5 w-3.5" />
-                {drawerVisible ? `隐藏终端抽屉 (${openTerminalTabs.length})` : `展开共享终端 (${openTerminalTabs.length})`}
-              </button>
-            )}
-            {page !== 'terminals' && openTerminalTabs.length === 0 && (
-              <button
-                type="button"
-                onClick={() => setPage('terminals')}
-                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
-              >
-                <Terminal className="h-3.5 w-3.5" /> 共享终端工作台
-              </button>
-            )}
+              {data && (
+                <span className="hidden font-mono text-[11px] text-slate-400 md:inline">
+                  在线 {data.overview.online_sessions} · 今日流量 {fmtTokens(data.overview.today_tokens)}
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={loadBootstrap}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-cyan-500/50 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-xs text-slate-300 hover:border-emerald-500/50 hover:text-white"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> 立即同步
+              <RefreshCw className="h-3.5 w-3.5" /> 刷新
             </button>
-          </div>
-        </header>
+          </header>
+        )}
 
-        {/* 非终端专页的主内容视图 */}
-        <main className={showWorkspaceInPage ? 'hidden' : 'min-h-0 flex-1 overflow-y-auto p-4'}>
+        <main
+          className={
+            isWorkspacePage
+              ? 'ccr-shell flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0c1014] text-[#e1e8ed]'
+              : 'flex-1 overflow-y-auto p-4 md:p-5'
+          }
+        >
+          {sseDisconnectedOnce && !sseConnected && (
+            <div className="flex shrink-0 items-center justify-between border-b border-amber-500/40 bg-amber-950/40 px-4 py-1.5 text-xs text-amber-200">
+              <span>实时流连接已断开，正在自动重连后端...</span>
+              <button
+                type="button"
+                onClick={loadBootstrap}
+                className="rounded border border-amber-400/50 px-2 py-0.5 text-[11px] hover:bg-amber-500/20"
+              >
+                重试
+              </button>
+            </div>
+          )}
           {error && (
-            <div className="mb-3 rounded border border-red-500/40 bg-red-950/30 px-4 py-2 text-xs text-red-300">
+            <div className="shrink-0 border-b border-red-500/40 bg-red-950/30 px-4 py-1.5 text-xs text-red-300">
               {error}
             </div>
           )}
           {!data ? (
-            <div className="py-20 text-center text-xs text-slate-500">正在同步远端 Claude / Codex / 共享终端数据...</div>
+            <div className="py-20 text-center text-xs text-slate-500">正在同步会话数据...</div>
           ) : (
             <>
-              {page === 'overview' && (
-                <OverviewPage
-                  data={data}
-                  onOpenMessages={openMessages}
-                  onOpenTerminal={openSessionTerminal}
-                  onSelectProject={openProject}
-                  onInspectSession={setInspectSession}
-                />
-              )}
-              {page === 'projects' && (
-                <ProjectsPage
-                  projects={data.projects}
-                  sessions={data.sessions}
-                  initialProjectKey={selectedProjectKey}
-                  onOpenMessages={openMessages}
-                  onOpenTerminal={openSessionTerminal}
-                  onInspectSession={setInspectSession}
-                />
-              )}
               {page === 'sessions' && (
                 <SessionsPage
-                  sessions={data.sessions}
-                  onOpenMessages={openMessages}
-                  onOpenTerminal={openSessionTerminal}
-                  onInspectSession={setInspectSession}
-                />
-              )}
-              {page === 'inbox' && (
-                <InboxPage
-                  sessions={data.sessions}
-                  onOpenMessages={openMessages}
-                  onOpenTerminal={openSessionTerminal}
-                  onRefresh={loadBootstrap}
+                  sessions={activeSessions}
+                  trashedSessions={trashedSessions}
+                  folders={data.folders || []}
+                  onOpenMessages={openSession}
+                  onCreateFolder={handleCreateFolder}
+                  onUpdateFolder={handleUpdateFolder}
+                  onDeleteFolder={handleDeleteFolder}
+                  onRenameSession={handleRenameSession}
+                  onMoveSession={handleMoveSessionToFolder}
+                  onTrashSession={handleTrashSession}
+                  onRestoreSession={handleRestoreSession}
+                  onDeleteSessionPermanently={handleDeleteSessionPermanently}
+                  onEmptyTrash={handleEmptyTrash}
                 />
               )}
               {page === 'messages' && (
                 <MessagesPage
                   projects={data.projects}
-                  sessions={data.sessions}
+                  folders={data.folders || []}
+                  sessions={activeSessions}
                   selectedSessionKey={selectedSessionKey}
-                  onSelectSession={setSelectedSessionKey}
-                  onOpenTerminal={openSessionTerminal}
-                  onOpenTmuxSession={openTmuxSessionDirect}
-                  onReadUpdated={loadBootstrap}
+                  onSelectSession={selectSessionByKey}
+                  onCreateFolder={handleCreateFolder}
+                  onUpdateFolder={handleUpdateFolder}
+                  onDeleteFolder={handleDeleteFolder}
+                  onRenameSession={handleRenameSession}
+                  onMoveSession={handleMoveSessionToFolder}
+                  onTrashSession={handleTrashSession}
                 />
               )}
-              {page === 'usage' && <UsagePage data={data} projects={data.projects} />}
-              {page === 'orchestration' && <OrchestrationPage onOpenTmuxSession={openTmuxSessionDirect} />}
-              {page === 'diagnostics' && <DiagnosticsPage />}
+              {page === 'usage' && (
+                <UsagePage
+                  data={data}
+                  projects={data.projects}
+                  folders={data.folders || []}
+                  onOpenSession={openSession}
+                />
+              )}
             </>
           )}
         </main>
-
-        {/* 单一持久化的共享终端实例宿主：在专页与底部抽屉间切换绝不销毁 xterm / WebSocket */}
-        {(showWorkspaceInPage || showWorkspaceInDrawer || keepWorkspaceHiddenAlive) && (
-          <div
-            className={
-              showWorkspaceInPage
-                ? 'min-h-0 flex-1 overflow-hidden p-4'
-                : showWorkspaceInDrawer
-                  ? drawerExpanded
-                    ? 'h-[44vh] min-h-[260px] shrink-0 border-t-2 border-emerald-500/40 shadow-2xl'
-                    : 'shrink-0 border-t border-slate-800'
-                  : 'hidden'
-            }
-          >
-            <TerminalWorkspace
-              mode={showWorkspaceInPage ? 'page' : 'drawer'}
-              projects={data?.projects || []}
-              openTabs={openTerminalTabs}
-              activeTabSession={activeTerminalSession}
-              splitTabSession={splitTerminalSession}
-              drawerExpanded={drawerExpanded}
-              onSelectTab={setActiveTerminalSession}
-              onSetSplitTab={setSplitTerminalSession}
-              onOpenTerminal={openTerminalTab}
-              onDetachTab={detachTerminalTab}
-              onToggleDrawerExpand={() => setDrawerExpanded((v) => !v)}
-              onCloseDrawer={() => setDrawerVisible(false)}
-              onSwitchToFullPage={() => setPage('terminals')}
-              onRefreshGlobal={loadBootstrap}
-            />
-          </div>
-        )}
       </div>
-
-      {/* 会话详情与诊断抽屉 */}
-      {inspectSession && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60" onClick={() => setInspectSession(null)}>
-          <div
-            className="flex h-full w-full max-w-lg flex-col border-l border-slate-800 bg-[#0d1421] p-5 text-xs shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-2">
-                <ProviderBadge provider={inspectSession.provider} />
-                <span className="text-sm font-bold text-white">{inspectSession.project_name}</span>
-                <StatusBadge status={inspectSession.status} />
-              </div>
-              <button type="button" onClick={() => setInspectSession(null)} className="text-slate-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 flex-1 space-y-3 overflow-y-auto">
-              <CopyCommandBar
-                command={inspectSession.entry.powershell_command}
-                label={inspectSession.can_jump ? 'SSH / PowerShell 同屏进入命令' : '只读会话说明'}
-                note={inspectSession.entry.note}
-              />
-              {takeoverMsg && (
-                <div className="rounded border border-cyan-500/40 bg-cyan-950/30 px-3 py-2 text-xs text-cyan-200">{takeoverMsg}</div>
-              )}
-              <div className="space-y-2 rounded border border-slate-800 bg-[#0b101b] p-3">
-                <div><span className="text-slate-500">完整 SID：</span><code className="font-mono text-slate-200">{inspectSession.session_id}</code></div>
-                <div><span className="text-slate-500">工程路径：</span><span className="font-mono text-slate-300">{inspectSession.cwd}</span></div>
-                <div><span className="text-slate-500">Git 分支：</span><span className="font-mono text-slate-300">{inspectSession.git_branch || '-'}</span></div>
-                <div><span className="text-slate-500">状态原因：</span><span className="text-slate-200">{inspectSession.status_reason}</span></div>
-                <div><span className="text-slate-500">跳转核验：</span><span className="text-slate-200">{inspectSession.jump_reason}</span></div>
-                {inspectSession.runtime && (
-                  <div>
-                    <span className="text-slate-500">进程身份：</span>
-                    <span className="font-mono text-slate-300">
-                      PID={inspectSession.runtime.pid} · procStart={inspectSession.runtime.proc_start} · TTY={inspectSession.runtime.tty || '无'}
-                    </span>
-                  </div>
-                )}
-                {inspectSession.terminal.tmux_pane && (
-                  <div>
-                    <span className="text-slate-500">tmux 绑定：</span>
-                    <span className="font-mono text-emerald-300">
-                      -L {inspectSession.terminal.tmux_socket} / {inspectSession.terminal.tmux_session} / {inspectSession.terminal.tmux_pane} ({inspectSession.terminal.pane_tty})
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-1.5 rounded border border-slate-800 bg-[#0b101b] p-3">
-                <div className="font-semibold text-cyan-300">Token 用量与统计口径</div>
-                <div className="grid grid-cols-2 gap-1.5 font-mono">
-                  <div>Total: {fmtTokens(inspectSession.usage.total_tokens)}</div>
-                  <div>请求: {inspectSession.usage.requests}</div>
-                  <div>Input: {fmtTokens(inspectSession.usage.input_tokens)}</div>
-                  <div>Output: {fmtTokens(inspectSession.usage.output_tokens)}</div>
-                  <div>Cache Read: {fmtTokens(inspectSession.usage.cache_read_tokens)}</div>
-                  <div>Cache Write: {fmtTokens(inspectSession.usage.cache_write_tokens)}</div>
-                </div>
-                <div className="pt-1 text-[11px] text-slate-500">{inspectSession.usage.accounting_note}</div>
-              </div>
-
-              {inspectSession.anomalies.length > 0 && (
-                <div className="rounded border border-amber-500/30 bg-amber-950/20 p-3 text-amber-200">
-                  <div className="font-semibold">异常消耗 / 重复读取提示</div>
-                  <ul className="mt-1 list-disc pl-4">
-                    {inspectSession.anomalies.map((a, i) => (
-                      <li key={i}>{a}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-
-            <div className="mt-3 flex flex-wrap justify-end gap-2 border-t border-slate-800 pt-3">
-              {inspectSession.can_jump && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = inspectSession
-                    setInspectSession(null)
-                    openSessionTerminal(target)
-                  }}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-emerald-400"
-                >
-                  <Terminal className="h-3.5 w-3.5" /> 进入共享终端
-                </button>
-              )}
-              {inspectSession.can_takeover && (
-                <button
-                  type="button"
-                  disabled={takeoverBusy}
-                  onClick={() => handleTakeover(inspectSession)}
-                  className="rounded bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
-                >
-                  {takeoverBusy ? '接管中...' : '接管并打开网页终端'}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  const target = inspectSession
-                  setInspectSession(null)
-                  openMessages(target)
-                }}
-                className="rounded bg-cyan-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-cyan-400"
-              >
-                打开实时消息页
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

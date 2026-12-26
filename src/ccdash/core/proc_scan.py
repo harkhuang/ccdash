@@ -60,10 +60,20 @@ def _read_cwd(pid: int, proc_root: Path) -> Optional[str]:
 
 
 def _read_interesting_fds(pid: int, proc_root: Path) -> tuple[Optional[str], list[str]]:
-    """返回 (tty, interesting_fd_targets)。仅收集 tty、锁文件与 jsonl 路径。"""
+    """返回 (tty, interesting_fd_targets)。仅收集 Claude 进程的 tty 与关联文件路径。"""
     fd_dir = proc_root / str(pid) / "fd"
     tty: Optional[str] = None
     targets: list[str] = []
+    for std_fd in ("0", "1", "2"):
+        try:
+            target = os.readlink(fd_dir / std_fd)
+            if target.startswith("/dev/pts/") or (target.startswith("/dev/tty") and target != "/dev/tty"):
+                tty = target
+                break
+        except Exception:
+            continue
+    if tty is not None:
+        return tty, targets
     try:
         entries = os.listdir(fd_dir)
     except Exception:
@@ -74,14 +84,8 @@ def _read_interesting_fds(pid: int, proc_root: Path) -> tuple[Optional[str], lis
         except Exception:
             continue
         if target.startswith("/dev/pts/") or (target.startswith("/dev/tty") and target != "/dev/tty"):
-            if name in ("0", "1", "2") or tty is None:
-                tty = target
-        elif (
-            "thread-writer-locks" in target
-            or target.endswith(".jsonl")
-            or ("/.claude/" in target and target.endswith(".json"))
-        ):
-            targets.append(target)
+            tty = target
+            break
     return tty, targets
 
 
@@ -119,9 +123,9 @@ def scan_user_processes(proc_root: Path = Path("/proc"), uid: Optional[int] = No
         if not cmdline:
             continue
         cwd = _read_cwd(pid, proc_root)
-        # 仅为潜在的 claude / codex 进程读取 fd，降低 /proc 扫描开销
+        # 仅为潜在的 claude 进程读取 tty，降低 /proc 扫描开销
         low = cmdline.lower()
-        if "claude" in low or "codex" in low:
+        if "claude" in low:
             tty, fds = _read_interesting_fds(pid, proc_root)
         else:
             tty, fds = None, []

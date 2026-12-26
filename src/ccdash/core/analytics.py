@@ -1,4 +1,4 @@
-"""Token 用量统计与趋势分析引擎（今日逐小时、近七日、按 Provider/工程/模型聚合）。"""
+"""Claude Code Token 用量统计与趋势分析引擎（今日逐小时、近七日、按工程/模型聚合）。"""
 
 from __future__ import annotations
 
@@ -16,41 +16,53 @@ def local_day_start_ms(now_ts: Optional[float] = None) -> int:
     return int(start.timestamp() * 1000)
 
 
-def build_overview_and_trends(
-    db: CCDashDB,
-    sessions: list[Session],
-    *,
-    project_key: Optional[str] = None,
-    provider: Optional[str] = None,
-    now_ts: Optional[float] = None,
-) -> dict[str, Any]:
-    now_s = now_ts if now_ts is not None else time.time()
-    now_dt = datetime.fromtimestamp(now_s)
-    today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_start_ms = int(today_start_dt.timestamp() * 1000)
-    seven_days_start_dt = today_start_dt - timedelta(days=6)
-    seven_days_start_ms = int(seven_days_start_dt.timestamp() * 1000)
-    five_min_ago_ms = int((now_s - 300) * 1000)
+_ANALYTICS_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 
+
+def _aggregate_events_cached(
+    db: CCDashDB,
+    *,
+    seven_days_start_dt: datetime,
+    seven_days_start_ms: int,
+    today_start_ms: int,
+    five_min_ago_ms: int,
+    project_key: Optional[str],
+    allowed_session_ids: Optional[frozenset[str]] = None,
+) -> dict[str, Any]:
+    sig = db.token_events_signature(seven_days_start_ms)
+    five_min_bucket = five_min_ago_ms // 15_000
+    allowed_sig = tuple(sorted(allowed_session_ids)) if allowed_session_ids is not None else None
+    cache_key = (
+        str(db.db_path),
+        seven_days_start_ms,
+        today_start_ms,
+        Provider.CLAUDE.value,
+        project_key or "",
+        allowed_sig,
+        sig,
+        five_min_bucket,
+    )
+    cached = _ANALYTICS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # 严格仅统计 Claude Code 事件
     events = db.query_token_events(
         since_ms=seven_days_start_ms,
-        provider=provider,
+        provider=Provider.CLAUDE.value,
         project_key=project_key,
     )
 
-    # 今日逐小时桶 (00..23)
     hourly: list[dict[str, Any]] = [
         {
             "hour": f"{h:02d}:00",
             "claude_tokens": 0,
-            "codex_tokens": 0,
             "total_tokens": 0,
             "requests": 0,
         }
         for h in range(24)
     ]
 
-    # 近七日桶
     daily_keys: list[str] = []
     daily_map: dict[str, dict[str, Any]] = {}
     for d in range(7):
@@ -60,7 +72,6 @@ def build_overview_and_trends(
             "date": day_str,
             "label": day_str[5:],
             "claude_tokens": 0,
-            "codex_tokens": 0,
             "total_tokens": 0,
             "requests": 0,
         }
@@ -71,15 +82,22 @@ def build_overview_and_trends(
     today_cache_read = 0
     today_cache_write = 0
     today_requests = 0
+    week_tokens = 0
+    week_requests = 0
     recent_5m_tokens = 0
 
-    by_model: dict[tuple[str, str], dict[str, Any]] = {}
+    by_model: dict[str, dict[str, Any]] = {}
     today_by_session: dict[tuple[str, str], dict[str, int]] = {}
     recent5m_by_session: dict[tuple[str, str], int] = {}
 
     for ev in events:
-        ts_ms = int(ev["timestamp_ms"])
         prov = str(ev["provider"])
+        if prov != Provider.CLAUDE.value:
+            continue
+        sid_ev = str(ev["session_id"])
+        if allowed_session_ids is not None and sid_ev not in allowed_session_ids:
+            continue
+        ts_ms = int(ev["timestamp_ms"])
         tot = int(ev["total_tokens"] or 0)
         inp = int(ev["input_tokens"] or 0)
         out = int(ev["output_tokens"] or 0)
@@ -91,11 +109,10 @@ def build_overview_and_trends(
         if day_str in daily_map:
             b = daily_map[day_str]
             b["total_tokens"] += tot
+            b["claude_tokens"] += tot
             b["requests"] += 1
-            if prov == Provider.CLAUDE.value:
-                b["claude_tokens"] += tot
-            elif prov == Provider.CODEX.value:
-                b["codex_tokens"] += tot
+            week_tokens += tot
+            week_requests += 1
 
         if ts_ms >= today_start_ms:
             today_tokens += tot
@@ -106,11 +123,8 @@ def build_overview_and_trends(
             today_requests += 1
             hb = hourly[ev_dt.hour]
             hb["total_tokens"] += tot
+            hb["claude_tokens"] += tot
             hb["requests"] += 1
-            if prov == Provider.CLAUDE.value:
-                hb["claude_tokens"] += tot
-            elif prov == Provider.CODEX.value:
-                hb["codex_tokens"] += tot
 
             sk = (prov, str(ev["session_id"]))
             sb = today_by_session.setdefault(
@@ -130,11 +144,10 @@ def build_overview_and_trends(
             recent5m_by_session[sk] = recent5m_by_session.get(sk, 0) + tot
 
         mname = str(ev.get("model") or "unknown")
-        mk = (prov, mname)
         mb = by_model.setdefault(
-            mk,
+            mname,
             {
-                "provider": prov,
+                "provider": Provider.CLAUDE.value,
                 "model": mname,
                 "requests": 0,
                 "input_tokens": 0,
@@ -151,19 +164,81 @@ def build_overview_and_trends(
         mb["cache_write_tokens"] += cw
         mb["total_tokens"] += tot
 
-    # 计算缓存命中率（分母仅包含有输入数据的事件；若无数据则为 None）
+    res = {
+        "hourly": hourly,
+        "daily_7d": [daily_map[k] for k in daily_keys],
+        "by_model": sorted(by_model.values(), key=lambda x: -x["total_tokens"]),
+        "today_by_session": today_by_session,
+        "recent5m_by_session": recent5m_by_session,
+        "today_tokens": today_tokens,
+        "today_input": today_input,
+        "today_output": today_output,
+        "today_cache_read": today_cache_read,
+        "today_cache_write": today_cache_write,
+        "today_requests": today_requests,
+        "week_tokens": week_tokens,
+        "week_requests": week_requests,
+        "recent_5m_tokens": recent_5m_tokens,
+    }
+    if len(_ANALYTICS_CACHE) > 64:
+        _ANALYTICS_CACHE.clear()
+    _ANALYTICS_CACHE[cache_key] = res
+    return res
+
+
+def build_overview_and_trends(
+    db: CCDashDB,
+    sessions: list[Session],
+    *,
+    project_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    allowed_session_ids: Optional[frozenset[str]] = None,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    del provider  # 仅支持 Claude Code
+    now_s = now_ts if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(now_s)
+    today_start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start_ms = int(today_start_dt.timestamp() * 1000)
+    seven_days_start_dt = today_start_dt - timedelta(days=6)
+    seven_days_start_ms = int(seven_days_start_dt.timestamp() * 1000)
+    five_min_ago_ms = int((now_s - 300) * 1000)
+
+    agg = _aggregate_events_cached(
+        db,
+        seven_days_start_dt=seven_days_start_dt,
+        seven_days_start_ms=seven_days_start_ms,
+        today_start_ms=today_start_ms,
+        five_min_ago_ms=five_min_ago_ms,
+        project_key=project_key,
+        allowed_session_ids=allowed_session_ids,
+    )
+    hourly = agg["hourly"]
+    daily_7d = agg["daily_7d"]
+    by_model_list = agg["by_model"]
+    today_by_session = agg["today_by_session"]
+    recent5m_by_session = agg["recent5m_by_session"]
+    today_tokens = agg["today_tokens"]
+    today_input = agg["today_input"]
+    today_output = agg["today_output"]
+    today_cache_read = agg["today_cache_read"]
+    today_cache_write = agg["today_cache_write"]
+    today_requests = agg["today_requests"]
+    recent_5m_tokens = agg["recent_5m_tokens"]
+
     cache_denom = today_input + today_cache_read + today_cache_write
     cache_hit_pct: Optional[float] = (
         round((today_cache_read / cache_denom) * 100.0, 1) if cache_denom > 0 else None
     )
 
-    # 上下文使用概览（只统计有真实上下文数据的在线或今日活跃会话）
     ctx_ratios: list[float] = []
     max_ctx_tokens = 0
     for s in sessions:
+        if s.provider != Provider.CLAUDE.value or s.is_trashed:
+            continue
         if project_key and s.project_key != project_key:
             continue
-        if provider and s.provider != provider:
+        if allowed_session_ids is not None and s.session_id not in allowed_session_ids:
             continue
         if s.usage.context_tokens and s.usage.context_window and s.usage.context_window > 0:
             if s.is_online or s.has_today_activity:
@@ -173,19 +248,17 @@ def build_overview_and_trends(
     filtered_sessions = [
         s
         for s in sessions
-        if (not project_key or s.project_key == project_key)
-        and (not provider or s.provider == provider)
+        if s.provider == Provider.CLAUDE.value
+        and not s.is_trashed
+        and (not project_key or s.project_key == project_key)
+        and (allowed_session_ids is None or s.session_id in allowed_session_ids)
     ]
 
-    claude_count = sum(1 for s in filtered_sessions if s.provider == Provider.CLAUDE.value)
-    codex_count = sum(1 for s in filtered_sessions if s.provider == Provider.CODEX.value)
-    shell_count = sum(1 for s in filtered_sessions if s.provider == Provider.SHELL.value)
+    claude_count = len(filtered_sessions)
     online_count = sum(1 for s in filtered_sessions if s.is_online)
     working_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WORKING)
     waiting_count = sum(1 for s in filtered_sessions if s.status == RuntimeStatus.WAITING)
     unread_count = sum(1 for s in filtered_sessions if s.is_unread)
-
-    # 仅统计产生过真实请求的会话数（统计隔离：零 Token 展示行不影响原有统计口径）
     today_billed_sessions = len(today_by_session)
 
     return {
@@ -197,10 +270,10 @@ def build_overview_and_trends(
             "today_cache_write_tokens": today_cache_write,
             "today_requests": today_requests,
             "today_billed_sessions": today_billed_sessions,
+            "week_tokens": agg["week_tokens"],
+            "week_requests": agg["week_requests"],
             "recent_5m_tokens": recent_5m_tokens,
             "claude_sessions": claude_count,
-            "codex_sessions": codex_count,
-            "shell_sessions": shell_count,
             "online_sessions": online_count,
             "working_count": working_count,
             "waiting_count": waiting_count,
@@ -211,21 +284,22 @@ def build_overview_and_trends(
             "max_context_tokens": max_ctx_tokens or None,
         },
         "hourly": hourly,
-        "daily_7d": [daily_map[k] for k in daily_keys],
-        "by_model": sorted(by_model.values(), key=lambda x: -x["total_tokens"]),
+        "daily_7d": daily_7d,
+        "by_model": by_model_list,
         "today_by_session": today_by_session,
         "recent5m_by_session": recent5m_by_session,
         "accounting_notes": {
             "claude": "Claude Code 从 ~/.claude/projects/*/*.jsonl 的 assistant.message.usage 读取，按 message.id 去重累加，防止流式多行重复统计。total = input + output + cache_read + cache_write。",
-            "codex": "Codex CLI 优先从 rollout JSONL 的 token_usage_record 按 response_id 去重读取单次 usage（其中 input_tokens 已含 cached_input_tokens）；旧格式回退至 event_msg:token_count 累计差值；已清理 rollout 的历史会话取 state_5.sqlite 的 tokens_used（明细标不可用）。",
         },
     }
 
 
 def aggregate_projects(sessions: list[Session]) -> list[Project]:
-    """按工程根目录聚合项目视图并计算 Token 占比。"""
+    """按工程根目录聚合 Claude 项目视图并计算 Token 占比。"""
     buckets: dict[str, Project] = {}
     for s in sessions:
+        if s.provider != Provider.CLAUDE.value or s.is_trashed:
+            continue
         p = buckets.get(s.project_key)
         if p is None:
             p = Project(
@@ -236,14 +310,9 @@ def aggregate_projects(sessions: list[Session]) -> list[Project]:
             )
             buckets[s.project_key] = p
         p.total_sessions += 1
+        p.claude_sessions += 1
         if s.is_online:
             p.online_sessions += 1
-        if s.provider == Provider.CLAUDE.value:
-            p.claude_sessions += 1
-        elif s.provider == Provider.CODEX.value:
-            p.codex_sessions += 1
-        elif s.provider == Provider.SHELL.value:
-            p.shell_sessions += 1
         if s.status == RuntimeStatus.WORKING:
             p.working_count += 1
         elif s.status == RuntimeStatus.WAITING:

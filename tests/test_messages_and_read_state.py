@@ -6,8 +6,6 @@ import json
 import time
 
 from ccdash.core.service import CCDashService
-from ccdash.tui.app import CCDashTUI
-from ccdash.tui.input_parser import InputEvent
 
 from conftest import DummyTmux, write_jsonl
 

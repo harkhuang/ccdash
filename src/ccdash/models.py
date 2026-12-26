@@ -15,8 +15,6 @@ from typing import Any, Optional
 
 class Provider(str, Enum):
     CLAUDE = "claude"
-    CODEX = "codex"
-    SHELL = "shell"
 
 
 class RuntimeStatus(str, Enum):
@@ -149,10 +147,6 @@ class TerminalBinding:
     pane_pid: Optional[int] = None
     managed: bool = False
     source_kind: str = "unmanaged"  # managed_tmux | direct_tmux | non_tmux | exited | unknown
-    attached_clients: int = 0
-    cli_clients: int = 0
-    web_clients: int = 0
-    peers: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -212,6 +206,11 @@ class Session:
     cwd: str
     git_branch: Optional[str] = None
     title: str = ""
+    custom_title: str = ""
+    display_name: str = ""
+    folder_id: Optional[str] = None
+    trashed_at_ms: int = 0
+    is_trashed: bool = False
     latest_summary: str = ""
     model: Optional[str] = None
     source_path: Optional[str] = None   # 主 JSONL 路径（若存在）
@@ -223,9 +222,6 @@ class Session:
     read_reason: str = ""
     can_jump: bool = False
     jump_reason: str = "非托管或未在专用 tmux 中运行"
-    can_takeover: bool = False
-    takeover_reason: str = ""
-    takeover_requires_strong_confirm: bool = False
 
     # 三种独立状态维度
     status: RuntimeStatus = RuntimeStatus.CLOSED
@@ -291,8 +287,6 @@ class Project:
     total_sessions: int = 0
     online_sessions: int = 0
     claude_sessions: int = 0
-    codex_sessions: int = 0
-    shell_sessions: int = 0
     working_count: int = 0
     waiting_count: int = 0
     unread_count: int = 0
@@ -302,23 +296,6 @@ class Project:
     token_share_pct: float = 0.0
     last_activity_ms: int = 0
     session_keys: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class JumpResult:
-    ok: bool
-    provider: str
-    session_id: str
-    source_client: str
-    target_session: Optional[str] = None
-    target_pane: Optional[str] = None
-    actual_session: Optional[str] = None
-    actual_pane: Optional[str] = None
-    reason: str = ""
-    marked_read_msg_id: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

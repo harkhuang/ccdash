@@ -1,67 +1,36 @@
-# CCDash V1.0 架构设计文档
+# CCDash V2 架构说明
 
-## 1. 设计目标与总体架构
+CCDash V2 专注于单一目标：**为 Claude Code (`claude`) 提供命令行与 Web 1:1 原生同步体验，以及文件夹分组管理与 Token 流量统计**。
 
-CCDash 采用 **一套 Python 数据核心 + 两个操作界面（Terminal TUI + Web Dashboard）**，全部后端与数据存储运行在远端 Linux 开发机，避免重量级微服务与额外中间件依赖。
+## 总体数据流
 
 ```
-Windows 本地 (PowerShell / Windows Terminal / Browser)
-   ├── dash       ──SSH (-t)──▶ tmux -L ccdash (共享 DASH + 受管 Claude/Codex 会话)
-   └── dash -Web  ──SSH (-L 18799:127.0.0.1:18799)──▶ FastAPI + SSE + React SPA
-                                                              │
-                                                              ▼
-                                                CCDashService (统一数据核心)
-                                    ┌─────────────────────────┼─────────────────────────┐
-                                    ▼                         ▼                         ▼
-                           ClaudeProvider              CodexProvider              CCDashDB (SQLite WAL)
-                        (~/.claude + /proc)        (~/.codex + /proc fd)      (已读水位 / 增量偏移 / Token事件)
+本地 Terminal ── 直接敲 claude (shim) ──┐
+其他 Terminal ── ccdash attach        ──┼──▶ tmux -u -L ccdash (真实 claude 进程, window-size latest)
+Web 浏览器    ── xterm.js + WS PTY    ──┘          ▲
+                 FastAPI + SSE                     │ /proc + ~/.claude/sessions/<pid>.json
+                 SQLite (WAL)                      └── ~/.claude/projects/*/*.jsonl (增量解析)
 ```
 
-## 2. 统一领域模型与三维度解耦
+## 核心模块职责
 
-在 `src/ccdash/models.py` 中明确分离：
-- **核心实体**：`Provider`、`Project`、`Session`、`RuntimeInstance`、`Message`、`Turn`、`TokenUsage`、`ReadState`、`TerminalBinding`。
-- **三种独立能力**：
-  - `can_discover`：能发现进程或日志（包括原生非托管与待关联进程）
-  - `can_read`：能阅读主日志或只读 SQLite 历史消息
-  - `can_jump`：经 8 环核验后确认可安全精准进入原始终端
-- **三种独立状态维度**：
-  - 运行状态：`working`（绿）/ `waiting`（亮黄）/ `idle`（蓝）/ `closed`（灰）/ `unknown`（明确原因）
-  - 消息状态：`is_unread`（独立橙色标记，不覆盖运行状态）
-  - 操作能力：`[进入]`（绿底黑粗体）/ `[只读]`（灰）
+| 模块 | 职责 |
+|---|---|
+| `src/ccdash/tmux_ctrl/launcher.py` | `claude` shim 入口：交互终端自动在 `-L ccdash` 启动；`--resume <sid>` 若目标已在线则直接共享接入；非交互调用（`-p`/管道/子命令）原样 `exec` 直通；支持 Web 端按需后台唤醒历史会话并自动回收超出上限的空闲唤醒会话 |
+| `src/ccdash/tmux_ctrl/server.py` | 专用 `-u -L ccdash -f /dev/null` tmux 封装：关闭状态栏、启用 `window-size latest` 与 `aggressive-resize`，确保多端来回切换自动贴合当前操作端尺寸 |
+| `src/ccdash/web/pty_bridge.py` | 服务端真实 PTY (`pty.openpty` + `TIOCSCTTY` + `TIOCSWINSZ`) 与 WebSocket 二进制帧双向直通桥接，UTF-8 流式透传零乱码 |
+| `src/ccdash/providers/claude.py` | `/proc` 进程扫描与 `procStart` 防 PID 复用核验；JSONL 增量偏移解析；`assistant.message.usage` 按 `message.id` 去重统计 Token |
+| `src/ccdash/db.py` | SQLite WAL 存储：`read_states`（单调已读水位）、`folders`（文件夹分组）、`session_preferences`（对话自定义命名、所属文件夹、回收站软删除状态）、`token_events`（去重流量事件）、`file_index_state` |
+| `src/ccdash/core/service.py` & `analytics.py` | 会话状态融合、回收站软删/恢复/彻底删除、以及支持按文件夹和工程维度的纯 Claude Token 聚合 |
+| `src/ccdash/web/api.py` | FastAPI REST + SSE + WebSocket PTY 接口；写接口与 WebSocket 统一校验同源 Origin 与持久化写令牌（`~/.local/share/ccdash/.web_write_token`） |
+| `web/src/App.tsx` | 永久固定的全局左侧导航栏 + 乐观更新状态中心（点击即已读、文件夹与重命名、回收站） |
+| `web/src/components/LiveTerminal.tsx` | 基于 `@xterm/xterm` + `FitAddon` 的沉浸式原生终端，自动适配网格尺寸与剪贴板快捷键 |
+| `web/src/components/SessionsPage.tsx` & `MessagesPage.tsx` | 文件夹树拖拽分组合并、原地重命名、回收站两层删除管理、以及对话终端与文本记录切换 |
+| `web/src/components/UsagePage.tsx` & `TrendChart.tsx` | 核心指标卡片、交互式悬浮 Tooltip 趋势图、文件夹分组流量占比与对话消耗排行 |
 
-## 3. 多终端共享 DASH 与原子来源跳转链路
+## 关键设计约定
 
-### 3.1 为什么采用专用 `tmux -L ccdash` + 原子 OSC-777 封包
-多个 PowerShell 终端可以同时附着到同一个共享 `ccdash-desk` 会话，但点击 `[进入]` 或按 `J` 时必须**只切换发起操作的那个终端**。
-
-在 `src/ccdash/tmux_ctrl/server.py` 中，CCDash 仅对专用 `-L ccdash` 实例安装守卫绑定（绝不改动用户全局 `~/.tmux.conf` 或默认 tmux server）：
-- 仅在 `#{==:#{session_name},ccdash-desk}` 时截获 `J`、`N`、`MouseDown1Pane`、`MouseUp1Pane`、`WheelUpPane`、`WheelDownPane`，通过 `send-keys -l` 向 DASH 发送**单条原子控制封包**：
-  `\x1b]777;ccdash;<kind>;#{client_tty};<arg1>;<arg2>\x07`
-- 同一封包同时携带动作、来源终端 `#{client_tty}` 与精确坐标 `(mouse_x, mouse_y)`，彻底消除来源标记与鼠标事件分步到达的交错/错配问题。
-- 非 DASH 会话（Claude / Codex / shell）保持 100% 原生透传，不截获小写 `j`/`n`、中文、多行粘贴或鼠标滚轮。
-- `F12` 绑定为 `ccdash _tmux-return "#{client_tty}"`，只把发起按键的终端切回共享 DASH，绝不连带切换 VS Code 或其他终端。
-
-### 3.2 统一跳转 8 环核验 (`src/ccdash/tmux_ctrl/jump.py`)
-所有进入入口（首页/项目页/详情页/消息页的 `[进入]` 按钮、正文双击、单会话项目双击、`J` 快捷键）全部汇合到 `execute_jump(service, provider, session_id, source_client)`：
-1. 校验 `source_client` 存在于当前 `tmux -L ccdash list-clients`
-2. 按完整 `(provider, session_id)` 唯一匹配目标（禁止索引/项目名/最近活动/唯一可跳猜测）
-3. 跳转前快照 `latest_completed_msg` 已读水位
-4. 实时核验目标进程 `PID` + `/proc/<pid>/stat` `procStart`（防 PID 复用）
-5. 核验进程 `TTY` 与目标 tmux `pane_tty` / `pane_id` / `session_name` 一致
-6. 仅对发起端执行 `tmux switch-client -c <source_client> -t <pane_id>`
-7. **切换后回读校验**：重新 `list-clients` 验证实际落点与预期一致，且目标进程仍存活
-8. 核验通过后才按跳转前快照单调推进已读，并写入脱敏一行式 `jump.log`
-
-## 4. TUI 精确 HitMap 与单双击仲裁
-
-- `src/ccdash/tui/renderer.py` 在渲染每个文本片段时基于 `wcwidth` 同步生成当前帧 `HitMap`，保证中文双宽字符、窄屏截断、缩放与刷新下 `[进入]`/`[只读]` 按钮列严格纵向对齐。
-- `src/ccdash/tui/input_parser.py` 中的 `ClickArbitrator` 按 `source_client` 独立跟踪按下与待定单击：
-  - 按钮与状态标签单击即时触发，不参与正文双击。
-  - 正文/项目名仅在**同一终端、同一页面、同一目标、同一区域且 300ms 内**才触发双击，并销毁挂起单击，避免先开消息页误标已读再跳走。
-  - 两个不同终端交错点击同一行绝不会合成双击。
-
-## 5. 增量解析与 SQLite 单调已读存储
-
-- `file_index_state` 记录每个 JSONL 的 `(inode, file_size, byte_offset, mtime_ns)`，仅增量读取以 `\n` 结尾的完整行，安全容忍半行落盘、截断重建与损坏行；大日志打开消息页时仅读取尾部 2MB。
-- `read_states` 采用 SQLite WAL 模式 + `BEGIN IMMEDIATE` 事务，按 `(read_timestamp_ms, read_ordinal)` 严格单调前进，支持 TUI 与 Web 实时共享且旧写入永不覆盖新位置。
+1. **只信实时事实**：进程与会话绑定严格核验 `PID`、`procStart`、`TTY` 与 tmux `pane_tty`，绝不按目录或时间猜测。
+2. **原生行为零侵入**：shim 将当前终端完整环境变量与参数显式传递给 `claude`，不修改用户全局 `~/.tmux.conf`，非交互调用直接 `os.execv` 零开销直通。
+3. **两层删除与账单保真**：软删除仅写入 `trashed_at_ms` 并在需要时关闭托管 tmux 会话；彻底删除会清理磁盘 JSONL 与 SQLite 缓存，但刻意保留 `token_events` 确保历史流量统计真实准确。
+4. **开机即用**：通过 `systemd --user`（`ccdash-web.service`，`Restart=always`）+ `loginctl enable-linger` 保证重启即自启常驻。

@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -62,79 +63,6 @@ CREATE TABLE IF NOT EXISTS token_events (
 CREATE INDEX IF NOT EXISTS idx_token_events_ts ON token_events(timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_token_events_project ON token_events(project_key, timestamp_ms);
 
-CREATE TABLE IF NOT EXISTS orch_graphs (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    goal TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'draft',
-    cwd TEXT NOT NULL DEFAULT '',
-    config_json TEXT NOT NULL DEFAULT '{}',
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS orch_tasks (
-    graph_id TEXT NOT NULL,
-    task_key TEXT NOT NULL,
-    title TEXT NOT NULL,
-    prompt TEXT NOT NULL DEFAULT '',
-    provider TEXT NOT NULL DEFAULT 'claude',
-    cwd TEXT NOT NULL DEFAULT '',
-    depends_on_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'pending',
-    priority INTEGER NOT NULL DEFAULT 0,
-    max_retries INTEGER NOT NULL DEFAULT 1,
-    retry_count INTEGER NOT NULL DEFAULT 0,
-    approval_required INTEGER NOT NULL DEFAULT 0,
-    approved INTEGER NOT NULL DEFAULT 0,
-    timeout_s INTEGER NOT NULL DEFAULT 0,
-    order_index INTEGER NOT NULL DEFAULT 0,
-    tmux_session TEXT,
-    tmux_pane TEXT,
-    tmux_socket TEXT,
-    assigned_session_id TEXT,
-    assigned_provider TEXT,
-    dispatch_started_at_ms INTEGER,
-    prompt_injected INTEGER NOT NULL DEFAULT 0,
-    result_summary TEXT NOT NULL DEFAULT '',
-    last_error TEXT NOT NULL DEFAULT '',
-    created_at_ms INTEGER NOT NULL,
-    started_at_ms INTEGER,
-    completed_at_ms INTEGER,
-    PRIMARY KEY (graph_id, task_key)
-);
-
-CREATE INDEX IF NOT EXISTS idx_orch_tasks_graph_status ON orch_tasks(graph_id, status);
-
-CREATE TABLE IF NOT EXISTS orch_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    graph_id TEXT NOT NULL,
-    task_key TEXT NOT NULL DEFAULT '',
-    timestamp_ms INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT '',
-    data_json TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS idx_orch_events_graph_ts ON orch_events(graph_id, timestamp_ms);
-
-CREATE TABLE IF NOT EXISTS orch_bot_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL DEFAULT 'default',
-    user_text TEXT NOT NULL,
-    bot_reply TEXT NOT NULL DEFAULT '',
-    proposed_actions_json TEXT NOT NULL DEFAULT '[]',
-    status TEXT NOT NULL DEFAULT 'answered',
-    graph_id TEXT,
-    provider TEXT,
-    created_at_ms INTEGER NOT NULL,
-    decided_at_ms INTEGER,
-    results_json TEXT NOT NULL DEFAULT '[]',
-    error_text TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_orch_bot_messages_session ON orch_bot_messages(session_id, id);
-
 CREATE TABLE IF NOT EXISTS session_cache (
     provider TEXT NOT NULL,
     session_id TEXT NOT NULL,
@@ -153,6 +81,52 @@ CREATE TABLE IF NOT EXISTS session_cache (
     latest_real_user_ts_ms INTEGER NOT NULL DEFAULT 0,
     message_count INTEGER NOT NULL DEFAULT 0,
     stats_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (provider, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS message_dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    client_request_id TEXT NOT NULL UNIQUE,
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    text_preview TEXT NOT NULL DEFAULT '',
+    text_hash TEXT NOT NULL DEFAULT '',
+    normalized_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    status_detail TEXT NOT NULL DEFAULT '',
+    target_socket TEXT,
+    target_pane TEXT,
+    target_pid INTEGER,
+    target_proc_start TEXT,
+    pre_user_ordinal INTEGER NOT NULL DEFAULT 0,
+    pre_asst_ordinal INTEGER NOT NULL DEFAULT 0,
+    confirmed_user_msg_id TEXT,
+    confirmed_user_ordinal INTEGER NOT NULL DEFAULT 0,
+    completed_asst_msg_id TEXT,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    delivered_at_ms INTEGER NOT NULL DEFAULT 0,
+    confirmed_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatches_session ON message_dispatches(provider, session_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS folders (
+    folder_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS session_preferences (
+    provider TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    custom_title TEXT NOT NULL DEFAULT '',
+    folder_id TEXT,
+    trashed_at_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider, session_id)
 );
 """
@@ -186,6 +160,10 @@ class CCDashDB:
     def _init_schema(self) -> None:
         conn = self._get_conn()
         conn.executescript(SCHEMA_SQL)
+        # 兼容已有旧表结构：幂等补齐 trashed_at_ms 列
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(session_preferences)").fetchall()}
+        if "trashed_at_ms" not in cols:
+            conn.execute("ALTER TABLE session_preferences ADD COLUMN trashed_at_ms INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
@@ -310,6 +288,22 @@ class CCDashDB:
             d["meta"] = {}
         return d
 
+    def get_all_file_states(self, provider: str) -> dict[str, dict[str, Any]]:
+        """批量加载指定 Provider 的全部增量文件索引状态，消除 N+1 查询瓶颈。"""
+        rows = self._get_conn().execute(
+            "SELECT * FROM file_index_state WHERE provider=?",
+            (provider,),
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            d = dict(row)
+            try:
+                d["meta"] = json.loads(d.pop("meta_json") or "{}")
+            except Exception:
+                d["meta"] = {}
+            out[d["source_path"]] = d
+        return out
+
     def upsert_file_state(
         self,
         *,
@@ -407,6 +401,14 @@ class CCDashDB:
                 (provider, session_id),
             )
 
+    def token_events_signature(self, since_ms: int) -> tuple[int, int, int]:
+        """O(log N) 索引统计签名 (count, max_ts, sum_total)，用于热路径跳过重复全量拉取 10K+ token_events。"""
+        row = self._get_conn().execute(
+            "SELECT COUNT(*), COALESCE(MAX(timestamp_ms), 0), COALESCE(SUM(total_tokens), 0) FROM token_events WHERE timestamp_ms >= ?",
+            (since_ms,),
+        ).fetchone()
+        return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
+
     def query_token_events(
         self,
         *,
@@ -494,3 +496,269 @@ class CCDashDB:
                 d["stats"] = {}
             out.append(d)
         return out
+
+    # ── Message Dispatches (Web 双向通信回执与幂等防重) ──────────────────────
+
+    def get_dispatch_by_client_request_id(self, client_request_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM message_dispatches WHERE client_request_id=?",
+            (client_request_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_dispatch(self, dispatch_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM message_dispatches WHERE dispatch_id=?",
+            (dispatch_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_session_dispatches(self, provider: str, session_id: str, limit: int = 12) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute(
+            """
+            SELECT * FROM message_dispatches
+            WHERE provider=? AND session_id=?
+            ORDER BY created_at_ms DESC
+            LIMIT ?
+            """,
+            (provider, session_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_inflight_dispatch(self, provider: str, session_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            """
+            SELECT * FROM message_dispatches
+            WHERE provider=? AND session_id=? AND status IN ('submitting', 'delivered')
+            ORDER BY created_at_ms DESC
+            LIMIT 1
+            """,
+            (provider, session_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def insert_dispatch(self, rec: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO message_dispatches (
+                    dispatch_id, client_request_id, provider, session_id,
+                    text_preview, text_hash, normalized_text,
+                    status, status_detail,
+                    target_socket, target_pane, target_pid, target_proc_start,
+                    pre_user_ordinal, pre_asst_ordinal,
+                    confirmed_user_msg_id, confirmed_user_ordinal, completed_asst_msg_id,
+                    created_at_ms, delivered_at_ms, confirmed_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["dispatch_id"],
+                    rec["client_request_id"],
+                    rec["provider"],
+                    rec["session_id"],
+                    rec.get("text_preview", ""),
+                    rec.get("text_hash", ""),
+                    rec.get("normalized_text", ""),
+                    rec["status"],
+                    rec.get("status_detail", ""),
+                    rec.get("target_socket"),
+                    rec.get("target_pane"),
+                    rec.get("target_pid"),
+                    rec.get("target_proc_start"),
+                    int(rec.get("pre_user_ordinal", 0)),
+                    int(rec.get("pre_asst_ordinal", 0)),
+                    rec.get("confirmed_user_msg_id"),
+                    int(rec.get("confirmed_user_ordinal", 0)),
+                    rec.get("completed_asst_msg_id"),
+                    int(rec.get("created_at_ms", 0)),
+                    int(rec.get("delivered_at_ms", 0)),
+                    int(rec.get("confirmed_at_ms", 0)),
+                    int(rec.get("updated_at_ms", 0)),
+                ),
+            )
+
+    def update_dispatch(self, dispatch_id: str, **fields: Any) -> Optional[dict[str, Any]]:
+        if not fields:
+            return self.get_dispatch(dispatch_id)
+        allowed = {
+            "status",
+            "status_detail",
+            "confirmed_user_msg_id",
+            "confirmed_user_ordinal",
+            "completed_asst_msg_id",
+            "delivered_at_ms",
+            "confirmed_at_ms",
+            "updated_at_ms",
+        }
+        cols = [k for k in fields if k in allowed]
+        if not cols:
+            return self.get_dispatch(dispatch_id)
+        sets = ", ".join(f"{c}=?" for c in cols)
+        vals = [fields[c] for c in cols] + [dispatch_id]
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE message_dispatches SET {sets} WHERE dispatch_id=?", vals)
+        return self.get_dispatch(dispatch_id)
+
+    # ── Folders & Session Preferences (文件夹分组与对话重命名) ────────────────
+
+    def list_folders(self) -> list[dict[str, Any]]:
+        rows = self._get_conn().execute(
+            "SELECT * FROM folders ORDER BY sort_order ASC, created_at_ms ASC"
+        ).fetchall()
+        return [
+            {
+                "folder_id": r["folder_id"],
+                "name": r["name"],
+                "sort_order": int(r["sort_order"]),
+                "collapsed": bool(r["collapsed"]),
+                "created_at_ms": int(r["created_at_ms"]),
+                "updated_at_ms": int(r["updated_at_ms"]),
+            }
+            for r in rows
+        ]
+
+    def get_folder(self, folder_id: str) -> Optional[dict[str, Any]]:
+        row = self._get_conn().execute(
+            "SELECT * FROM folders WHERE folder_id=?", (folder_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "folder_id": row["folder_id"],
+            "name": row["name"],
+            "sort_order": int(row["sort_order"]),
+            "collapsed": bool(row["collapsed"]),
+            "created_at_ms": int(row["created_at_ms"]),
+            "updated_at_ms": int(row["updated_at_ms"]),
+        }
+
+    def create_folder(self, name: str) -> dict[str, Any]:
+        clean_name = (name or "").strip()[:64] or "新建文件夹"
+        now_ms = int(time.time() * 1000)
+        folder_id = f"fld-{uuid.uuid4().hex[:12]}"
+        with self.transaction() as conn:
+            max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM folders").fetchone()
+            next_order = (int(max_row[0]) if max_row else 0) + 10
+            conn.execute(
+                """
+                INSERT INTO folders (folder_id, name, sort_order, collapsed, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, 0, ?, ?)
+                """,
+                (folder_id, clean_name, next_order, now_ms, now_ms),
+            )
+        return {
+            "folder_id": folder_id,
+            "name": clean_name,
+            "sort_order": next_order,
+            "collapsed": False,
+            "created_at_ms": now_ms,
+            "updated_at_ms": now_ms,
+        }
+
+    def update_folder(
+        self,
+        folder_id: str,
+        *,
+        name: Optional[str] = None,
+        collapsed: Optional[bool] = None,
+        sort_order: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        updates: list[str] = []
+        vals: list[Any] = []
+        if name is not None:
+            clean = name.strip()[:64]
+            if clean:
+                updates.append("name=?")
+                vals.append(clean)
+        if collapsed is not None:
+            updates.append("collapsed=?")
+            vals.append(1 if collapsed else 0)
+        if sort_order is not None:
+            updates.append("sort_order=?")
+            vals.append(int(sort_order))
+        if not updates:
+            return self.get_folder(folder_id)
+        updates.append("updated_at_ms=?")
+        vals.append(int(time.time() * 1000))
+        vals.append(folder_id)
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE folders SET {', '.join(updates)} WHERE folder_id=?", vals)
+        return self.get_folder(folder_id)
+
+    def delete_folder(self, folder_id: str) -> bool:
+        now_ms = int(time.time() * 1000)
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE session_preferences SET folder_id=NULL, updated_at_ms=? WHERE folder_id=?",
+                (now_ms, folder_id),
+            )
+            cur = conn.execute("DELETE FROM folders WHERE folder_id=?", (folder_id,))
+            return cur.rowcount > 0
+
+    def get_all_session_preferences(self) -> dict[tuple[str, str], dict[str, Any]]:
+        rows = self._get_conn().execute("SELECT * FROM session_preferences").fetchall()
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            out[(r["provider"], r["session_id"])] = {
+                "custom_title": r["custom_title"] or "",
+                "folder_id": r["folder_id"] or None,
+                "trashed_at_ms": int(r["trashed_at_ms"] or 0),
+                "updated_at_ms": int(r["updated_at_ms"]),
+            }
+        return out
+
+    def upsert_session_preference(
+        self,
+        provider: str,
+        session_id: str,
+        *,
+        custom_title: Any = ...,
+        folder_id: Any = ...,
+        trashed_at_ms: Any = ...,
+    ) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT custom_title, folder_id, trashed_at_ms FROM session_preferences WHERE provider=? AND session_id=?",
+                (provider, session_id),
+            ).fetchone()
+            cur_title = (row["custom_title"] if row else "") or ""
+            cur_folder = (row["folder_id"] if row else None) or None
+            cur_trashed = int(row["trashed_at_ms"] or 0) if row else 0
+
+            next_title = cur_title if custom_title is ... else (str(custom_title or "").strip()[:120])
+            next_folder = cur_folder if folder_id is ... else ((str(folder_id).strip() or None) if folder_id else None)
+            next_trashed = cur_trashed if trashed_at_ms is ... else max(0, int(trashed_at_ms or 0))
+
+            conn.execute(
+                """
+                INSERT INTO session_preferences (provider, session_id, custom_title, folder_id, trashed_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, session_id) DO UPDATE SET
+                    custom_title=excluded.custom_title,
+                    folder_id=excluded.folder_id,
+                    trashed_at_ms=excluded.trashed_at_ms,
+                    updated_at_ms=excluded.updated_at_ms
+                """,
+                (provider, session_id, next_title, next_folder, next_trashed, now_ms),
+            )
+        return {
+            "provider": provider,
+            "session_id": session_id,
+            "custom_title": next_title,
+            "folder_id": next_folder,
+            "trashed_at_ms": next_trashed,
+            "updated_at_ms": now_ms,
+        }
+
+    def purge_session_records(self, provider: str, session_id: str, source_path: Optional[str] = None) -> None:
+        """彻底清理会话在 SQLite 中的状态记录（刻意保留 token_events 历史流量账单）。"""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM session_cache WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM read_states WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM message_dispatches WHERE provider=? AND session_id=?", (provider, session_id))
+            conn.execute("DELETE FROM session_preferences WHERE provider=? AND session_id=?", (provider, session_id))
+            if source_path:
+                conn.execute("DELETE FROM file_index_state WHERE source_path=?", (source_path,))
+            else:
+                conn.execute("DELETE FROM file_index_state WHERE provider=? AND session_id=?", (provider, session_id))
