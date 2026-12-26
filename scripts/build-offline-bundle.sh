@@ -65,7 +65,9 @@ done
 ROOT_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 export CCDASH_WEB_DIST="$ROOT_DIR/web/dist"
 if [ -d "$HOME/.local/tmux/share/terminfo" ]; then
+  export TERMINFO="$HOME/.local/tmux/share/terminfo"
   export TERMINFO_DIRS="$HOME/.local/tmux/share/terminfo:/usr/share/terminfo:/lib/terminfo"
+  export LD_LIBRARY_PATH="$HOME/.local/tmux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 exec "$ROOT_DIR/runtime/python/bin/python3" -m ccdash.cli "$@"
 EOF
