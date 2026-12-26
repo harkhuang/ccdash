@@ -110,8 +110,12 @@ if [ "$need_tmux" -eq 1 ] && [ -f "$TMUX_TAR" ]; then
   echo "[CCDash Offline] 检测到系统 tmux 缺失或版本较低，正在离线安装内置 tmux 3.8a..."
   TMP_TMUX="$(mktemp -d)"
   tar -xzf "$TMUX_TAR" -C "$TMP_TMUX"
-  if [ -x "$TMP_TMUX/install.sh" ]; then
-    (cd "$TMP_TMUX" && bash ./install.sh --prefix "$HOME/.local" || bash ./install.sh)
+  TMUX_INSTALLER="$(find "$TMP_TMUX" -maxdepth 2 -type f -name install.sh | head -n1 || true)"
+  if [ -n "$TMUX_INSTALLER" ]; then
+    bash "$TMUX_INSTALLER" --prefix "$HOME/.local/tmux" --force
+    if [ -x "$HOME/.local/tmux/bin/tmux" ]; then
+      ln -sf "$HOME/.local/tmux/bin/tmux" "$BIN_DIR/tmux"
+    fi
   else
     TMUX_BIN="$(find "$TMP_TMUX" -type f -name tmux -perm -u+x | head -n1 || true)"
     if [ -n "$TMUX_BIN" ]; then
@@ -120,6 +124,8 @@ if [ "$need_tmux" -eq 1 ] && [ -f "$TMUX_TAR" ]; then
     fi
   fi
   rm -rf "$TMP_TMUX"
+  hash -r 2>/dev/null || true
+  echo "[CCDash Offline] 当前 tmux 版本: $(tmux -V 2>/dev/null || echo unknown)"
 fi
 
 # 2. 安装 ccdash 入口命令
